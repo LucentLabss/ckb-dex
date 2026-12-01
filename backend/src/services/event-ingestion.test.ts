@@ -6,6 +6,9 @@ import { MongoMemoryReplSet } from "mongodb-memory-server";
 import { ccc } from "@ckb-ccc/core";
 
 import { EventIngestionService } from "./event-ingestion.js";
+import { encodeDexV2SettlementWitness } from "../utils/dex-v2-codec.js";
+import { dropUniqueSettlementIndex } from "./backfill.js";
+import DexOrderBot from "../bot/index.js";
 import {
   registerChainVerification,
   type ChainReader,
@@ -54,7 +57,7 @@ const settleTx = hash("c1");
 const AMOUNT = 1000n;
 const PRICE = 3_000_000_000n;
 
-function putOrderTx(op: { txHash: Hex }, side: 0 | 1, maker: typeof ownerLock, block = 900n, blockHash = hash("b1"), funder?: Hex) {
+function putOrderTx(op: { txHash: Hex }, side: 0 | 1, maker: typeof ownerLock, block = 900n, blockHash = hash("b1"), funder?: Hex, amount = AMOUNT) {
   const makerHash = lockHash(maker);
   chain.txs.set(op.txHash, {
     status: "committed",
@@ -64,15 +67,15 @@ function putOrderTx(op: { txHash: Hex }, side: 0 | 1, maker: typeof ownerLock, b
     inputs: [],
     inputLockHashes: [funder ?? makerHash],
     outputs: [{
-      lock: { ...dexLock, args: orderArgs(side, makerHash, AMOUNT, PRICE) },
+      lock: { ...dexLock, args: orderArgs(side, makerHash, amount, PRICE) },
       type: side === 1 ? xudtType : undefined,
       capacity: 10_000_000_000n,
-      data: side === 1 ? (ccc.hexFrom(ccc.numLeToBytes(AMOUNT, 16)) as Hex) : "0x",
+      data: side === 1 ? (ccc.hexFrom(ccc.numLeToBytes(amount, 16)) as Hex) : "0x",
     }],
   });
 }
 
-function orderEvent(op: { txHash: Hex; index: string }, side: 0 | 1, maker: typeof ownerLock, eventId: string, block = "900", blockHash = hash("b1")): BotEvent {
+function orderEvent(op: { txHash: Hex; index: string }, side: 0 | 1, maker: typeof ownerLock, eventId: string, block = "900", blockHash = hash("b1"), amount = AMOUNT): BotEvent {
   const makerHash = lockHash(maker);
   return {
     schemaVersion: 1,
@@ -84,15 +87,15 @@ function orderEvent(op: { txHash: Hex; index: string }, side: 0 | 1, maker: type
     eventType: "order-confirmed",
     outPoint: op,
     order: {
-      lockScript: { ...dexLock, args: orderArgs(side, makerHash, AMOUNT, PRICE) },
+      lockScript: { ...dexLock, args: orderArgs(side, makerHash, amount, PRICE) },
       typeScript: side === 1 ? xudtType : undefined,
-      cellData: side === 1 ? (ccc.hexFrom(ccc.numLeToBytes(AMOUNT, 16)) as Hex) : "0x",
+      cellData: side === 1 ? (ccc.hexFrom(ccc.numLeToBytes(amount, 16)) as Hex) : "0x",
       capacity: "10000000000",
       ownerLock: maker,
       ownerLockHash: makerHash,
       direction: side === 1 ? "ASK" : "BID",
       pricePerToken: PRICE.toString(),
-      tokenAmount: AMOUNT.toString(),
+      tokenAmount: amount.toString(),
       xudtTypeHash: xudtHash,
       blockNumber: block,
       txIndex: "0",
@@ -296,7 +299,7 @@ test("trade-confirmed requires a settlement that spends both orders and matching
 
   assert.equal((await service.ingest(tradeEvent("t-ok"))).status, "APPLIED");
   assert.equal((await OrderModel.findById(orderId(sellOutPoint)).lean())?.status, "FILLED");
-  assert.equal((await TradeModel.findById(settleTx).lean())?.status, "CONFIRMED");
+  assert.equal((await TradeModel.findOne({ settlementTxHash: settleTx }).lean())?.status, "CONFIRMED");
 });
 
 const reorgEvent = (id: string, number: string, oldHash: Hex, ancestor?: string): BotEvent => ({
@@ -325,12 +328,12 @@ test("a reorg orphans reverted creations, reopens reverted fills, and reverts tr
   assert.equal(sell?.status, "LIVE");
   assert.equal(sell?.spentAtBlock, undefined);
   assert.equal(sell?.settlementTxHash, undefined);
-  assert.equal((await TradeModel.findById(settleTx).lean())?.status, "REVERTED");
+  assert.equal((await TradeModel.findOne({ settlementTxHash: settleTx }).lean())?.status, "REVERTED");
 
   // The settlement is re-included in a different block: it confirms again under a new event id.
   putSettlement(951n, hash("f1"));
   assert.equal((await service.ingest(tradeEvent("t-again", "951", hash("f1")))).status, "APPLIED");
-  const trade = await TradeModel.findById(settleTx).lean();
+  const trade = await TradeModel.findOne({ settlementTxHash: settleTx }).lean();
   assert.equal(trade?.status, "CONFIRMED");
   assert.equal(trade?.blockHash, hash("f1"));
   assert.equal((await OrderModel.findById(orderId(buyOutPoint)).lean())?.status, "FILLED");
@@ -340,7 +343,7 @@ test("a reorg orphans reverted creations, reopens reverted fills, and reverts tr
   chain.canonical.set(900n, hash("e0"));
   await service.ingest(reorgEvent("r2", "900", hash("b1"), "899"));
   assert.equal((await OrderModel.findById(orderId(sellOutPoint)).lean())?.status, "ORPHANED");
-  assert.equal((await TradeModel.findById(settleTx).lean())?.status, "REVERTED");
+  assert.equal((await TradeModel.findOne({ settlementTxHash: settleTx }).lean())?.status, "REVERTED");
 
   // The creating transaction is re-mined in another block and re-indexed.
   putOrderTx(sellOutPoint, 1, ownerLock, 902n, hash("e1"));
@@ -358,4 +361,165 @@ test("redelivering order-confirmed for an indexed order does not reset it", asyn
   const again = await service.ingest(orderEvent(sellOutPoint, 1, ownerLock, "second"));
   assert.equal(again.reason, "order-already-indexed");
   assert.equal((await OrderModel.findById(orderId(sellOutPoint)).lean())?.status, "RESERVED");
+});
+
+const secondSellOutPoint = { txHash: hash("a3"), index: "0" };
+
+/** One 1000 buy settled against sells of 400 and 600 in a single transaction, as the bot tracks it. */
+async function seedBatch() {
+  const legs = [
+    { outPoint: buyOutPoint, side: 0 as const, maker: buyerLock, amount: 1000n },
+    { outPoint: sellOutPoint, side: 1 as const, maker: ownerLock, amount: 400n },
+    { outPoint: secondSellOutPoint, side: 1 as const, maker: ownerLock, amount: 600n },
+  ];
+  for (const { outPoint, side, maker, amount } of legs) {
+    putOrderTx(outPoint, side, maker, 900n, hash("b1"), undefined, amount);
+    await service.ingest(orderEvent(outPoint, side, maker, `created-${outPoint.txHash}`, "900", hash("b1"), amount));
+  }
+  const outPoints = legs.map((leg) => leg.outPoint);
+  chain.txs.set(settleTx, {
+    status: "committed", blockNumber: 950n, blockHash: hash("b2"), txIndex: 1n,
+    inputs: outPoints, inputLockHashes: [], outputs: [],
+  });
+  const submitted = await service.ingest({
+    schemaVersion: 1, eventId: `settlement-submitted:${settleTx}`, occurredAt: "2026-08-24T12:00:00.000Z",
+    eventType: "settlement-submitted", orderOutPoints: outPoints, settlementTxHash: settleTx,
+  });
+  assert.equal(submitted.status, "APPLIED");
+
+  const bot = Object.create(DexOrderBot.prototype) as DexOrderBot;
+  Object.assign(bot, {
+    ingestionService: service,
+    client: {
+      getTransaction: async () => ({
+        status: "committed", blockNumber: 950n, blockHash: hash("b2"),
+        transaction: { inputs: outPoints.map((previousOutput) => ({ previousOutput })) },
+      }),
+    },
+  });
+  return { bot, outPoints };
+}
+
+async function assertBatchRecorded(outPoints: Array<{ txHash: Hex; index: string }>) {
+  for (const outPoint of outPoints) {
+    assert.equal((await OrderModel.findById(orderId(outPoint)).lean())?.status, "FILLED");
+  }
+  const trades = await TradeModel.find({ settlementTxHash: settleTx }).lean();
+  assert.deepEqual(
+    trades.map((trade) => [trade.sellOrderOutPoint.txHash, trade.tokenAmount]).sort(),
+    [[sellOutPoint.txHash, "400"], [secondSellOutPoint.txHash, "600"]],
+  );
+  // The trades endpoint rejects cursors holding longer ids.
+  assert.ok(trades.every((trade) => trade._id.length <= 200));
+}
+
+test("a confirmed batch settlement fills every order and records one trade per sell", async () => {
+  const { bot, outPoints } = await seedBatch();
+  await bot.retryFailSwaps();
+  await assertBatchRecorded(outPoints);
+});
+
+test("a batch interrupted after its first trade is completed on the next tick", async () => {
+  const { bot, outPoints } = await seedBatch();
+  let trades = 0;
+  Object.assign(bot, {
+    ingestionService: {
+      ingest: async (event: BotEvent) => {
+        if (++trades === 2) throw new Error("database unavailable");
+        return service.ingest(event);
+      },
+    },
+  });
+  await assert.rejects(bot.retryFailSwaps(), /database unavailable/);
+  assert.equal(await TradeModel.countDocuments(), 1);
+
+  Object.assign(bot, { ingestionService: service });
+  await bot.retryFailSwaps();
+  await assertBatchRecorded(outPoints);
+});
+
+test("the legacy one-trade-per-transaction index is removed from existing databases", async () => {
+  await TradeModel.collection.createIndex({ settlementTxHash: 1 }, { unique: true });
+  assert.equal(await dropUniqueSettlementIndex(), true);
+  assert.equal(await dropUniqueSettlementIndex(), false);
+  const { bot, outPoints } = await seedBatch();
+  await bot.retryFailSwaps();
+  await assertBatchRecorded(outPoints);
+});
+
+/** A committed one-to-one settlement by another matcher that also spends one input the bot doesn't track. */
+async function seedSettlementWithExtraInput(extraLock: typeof buyerLock) {
+  for (const [outPoint, side, maker] of [[buyOutPoint, 0, buyerLock], [sellOutPoint, 1, ownerLock]] as const) {
+    putOrderTx(outPoint, side, maker);
+    await service.ingest(orderEvent(outPoint, side, maker, `created-${outPoint.txHash}`));
+  }
+  const inputs = [buyOutPoint, sellOutPoint, { txHash: hash("a4"), index: "0" }];
+  chain.txs.set(settleTx, {
+    status: "committed", blockNumber: 950n, blockHash: hash("b2"), txIndex: 1n,
+    inputs, inputLockHashes: [], outputs: [],
+  });
+
+  const bot = Object.create(DexOrderBot.prototype) as DexOrderBot;
+  Object.assign(bot, {
+    config: { dexOrderLockScript: dexLock },
+    ingestionService: service,
+    client: { getCell: async () => ({ cellOutput: { lock: extraLock } }) },
+  });
+  return () => (bot as any).recordSettlement(settleTx, {
+    status: "committed", blockNumber: 950n, blockHash: hash("b2"),
+    transaction: { inputs: inputs.map((previousOutput) => ({ previousOutput })) },
+  }) as Promise<boolean>;
+}
+
+test("a settlement with an unrelated extra input is still recorded", async () => {
+  const record = await seedSettlementWithExtraInput(buyerLock);
+  assert.equal(await record(), true);
+  assert.equal((await OrderModel.findById(orderId(buyOutPoint)).lean())?.status, "FILLED");
+  assert.equal((await OrderModel.findById(orderId(sellOutPoint)).lean())?.status, "FILLED");
+  assert.equal((await TradeModel.findOne({ settlementTxHash: settleTx }).lean())?.tokenAmount, AMOUNT.toString());
+});
+
+test("a settlement spending an order the bot doesn't know is not recorded", async () => {
+  const record = await seedSettlementWithExtraInput({ ...dexLock, args: "0x01" });
+  assert.equal(await record(), false);
+  assert.equal(await TradeModel.countDocuments(), 0);
+});
+
+/** A buy at 12 settled against a sell at 10, with the witness naming input `takerIndex` as the taker. */
+async function recordV2Trade(takerIndex: number) {
+  for (const [outPoint, side, maker, price] of [
+    [buyOutPoint, 0, buyerLock, "12"], [sellOutPoint, 1, ownerLock, "10"],
+  ] as const) {
+    putOrderTx(outPoint, side, maker);
+    await service.ingest(orderEvent(outPoint, side, maker, `created-${outPoint.txHash}`));
+    await OrderModel.updateOne({ _id: orderId(outPoint) }, { $set: { orderVersion: 2, pricePerToken: price } });
+  }
+  const fill = {
+    base: AMOUNT, quote: 1n, payout: 0, refund: 0xffffffff, successor: 0xffffffff,
+    networkFee: 0n, treasuryCapacity: 0n,
+  };
+  const witnesses = [ccc.hexFrom(ccc.WitnessArgs.from({
+    lock: encodeDexV2SettlementWitness({ takerIndex, treasuryOutputIndex: 0xffffffff, fills: [fill, fill] }),
+  }).toBytes()) as Hex];
+  const inputs = [buyOutPoint, sellOutPoint];
+  chain.txs.set(settleTx, {
+    status: "committed", blockNumber: 950n, blockHash: hash("b2"), txIndex: 1n,
+    inputs, witnesses, inputLockHashes: [], outputs: [],
+  });
+
+  const bot = Object.create(DexOrderBot.prototype) as DexOrderBot;
+  Object.assign(bot, { ingestionService: service });
+  await (bot as any).recordSettlement(settleTx, {
+    status: "committed", blockNumber: 950n, blockHash: hash("b2"),
+    transaction: { inputs: inputs.map((previousOutput) => ({ previousOutput })), witnesses },
+  });
+  return (await TradeModel.findOne({ settlementTxHash: settleTx }).lean())?.price;
+}
+
+test("trade history shows the waiting buyer's price when the seller is the taker", async () => {
+  assert.equal(await recordV2Trade(1), "12");
+});
+
+test("trade history shows the waiting seller's price when the buyer is the taker", async () => {
+  assert.equal(await recordV2Trade(0), "10");
 });

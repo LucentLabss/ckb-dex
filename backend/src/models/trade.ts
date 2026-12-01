@@ -75,7 +75,8 @@ export const TradeSchema = new Schema<TradeDocument>(
   { timestamps: true },
 );
 
-TradeSchema.index({ settlementTxHash: 1 }, { unique: true });
+// Not unique: a batch settlement records one trade per buy/sell leg.
+TradeSchema.index({ settlementTxHash: 1, _id: 1 });
 TradeSchema.index({ "buyOrderOutPoint.txHash": 1, "buyOrderOutPoint.index": 1 });
 TradeSchema.index({ "sellOrderOutPoint.txHash": 1, "sellOrderOutPoint.index": 1 });
 TradeSchema.index({ xudtTypeHash: 1, status: 1, blockNum: -1, _id: 1 });

@@ -28,6 +28,7 @@ Copy `.env.example` to `.env`.
 | `CKB_RPC_URL` | `https://testnet.ckb.dev` | CKB node RPC. |
 | `PORT` | `3000` | HTTP and WebSocket port. |
 | `CONFIRMATION_DEPTH` | `10` | Blocks a transaction must be buried under before it is indexed. |
+| `BOT_POLL_INTERVAL_MS` | `15000` | How often the bot scans for new orders and runs matching (two independent loops). |
 | `API_VERSION` | `1` | Sets the base path, `/api/v<N>`. |
 | `NODE_ENV` | `development` | `production` or `development`. |
 

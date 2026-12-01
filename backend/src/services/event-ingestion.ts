@@ -1,5 +1,6 @@
 // Applies idempotent bot events to MongoDB order and trade projections while enforcing lifecycle rules.
 import mongoose, { ClientSession } from "mongoose";
+import { ccc } from "@ckb-ccc/core";
 import {
   BotEvent,
   ChainReorgEvent,
@@ -392,7 +393,13 @@ export class EventIngestionService {
       };
     }
 
-    if (orders.some((order) => !canTransition(order.status, "FILLED"))) {
+    // In a batch, one order takes part in several trades: after the first it is already FILLED
+    // by this same settlement, which must not block recording the rest.
+    const filledByThisSettlement = (order: (typeof orders)[number]) => order.status === "FILLED"
+      && order.settlementTxHash === event.trade.settlementTxHash
+      && order.spentBlockHash === event.blockHash;
+
+    if (orders.some((order) => !filledByThisSettlement(order) && !canTransition(order.status, "FILLED"))) {
       return {
         status: "IGNORED",
         eventId: event.eventId,
@@ -411,7 +418,18 @@ export class EventIngestionService {
       await order.save({ session: ctx.session });
     }
 
-    const tradeId = event.trade.settlementTxHash;
+    // One trade per buy/sell leg; a batch settlement has several. Looking the leg up first
+    // also finds trades stored under the older id (the bare transaction hash).
+    const recorded = await TradeModel.findOne({
+      settlementTxHash: event.trade.settlementTxHash,
+      "buyOrderOutPoint.txHash": event.buyOrderOutPoint.txHash,
+      "buyOrderOutPoint.index": event.buyOrderOutPoint.index,
+      "sellOrderOutPoint.txHash": event.sellOrderOutPoint.txHash,
+      "sellOrderOutPoint.index": event.sellOrderOutPoint.index,
+    }, { _id: 1 }).session(ctx.session);
+    // The leg is hashed to keep the id within the length the trades pagination cursor accepts.
+    const legHash = ccc.hashCkb(ccc.bytesFrom(`${buyOrderId}|${sellOrderId}`, "utf8"));
+    const tradeId = recorded?._id ?? `${event.trade.settlementTxHash}:${legHash}`;
 
     await TradeModel.findByIdAndUpdate(
       tradeId,

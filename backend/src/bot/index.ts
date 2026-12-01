@@ -7,12 +7,21 @@ import { Config, Hex, Script, HashType } from "../types/index.js";
 import type { BotEvent } from "../schemas/bot-events.js";
 import AppError from "../services/error.js";
 import { EventIngestionService } from "../services/event-ingestion.js";
+import { executionPrice } from "../services/event-verification.js";
 import { toBuffer, toHex } from "../utils/index.js";
 import { getDeployment, getAssetType, createDeploymentClient, verifyDeployment, assertDexConfiguration } from "../../../shared/deployment.mjs";
 import { MatchHealth, ORDER_QUARANTINE_MS } from "./match-health.js";
 import { allocateSettlementCapacity } from "../../../shared/settlement-capacity.mjs";
 
 export type OrderDoc = HydratedDocumentFromSchema<typeof OrderSchema>;
+
+export interface OrderMatch {
+  buy: OrderDoc;
+  /** The best-priority sell. */
+  sell: OrderDoc;
+  /** V2 only: further sells filled by the same buy in the same transaction, best price first. */
+  moreSells?: OrderDoc[];
+}
 
 export { decodeDexOrderArgs } from "../utils/dex-order-args.js";
 export type { DecodedDexOrderArgs } from "../utils/dex-order-args.js";
@@ -24,6 +33,7 @@ import {
   type DexV2Order,
   type DexV2MarketConfig,
   NATIVE_ASSET_HASH,
+  MAX_ORDERS,
 } from "../utils/dex-v2-codec.js";
 import { buildV2Settlement, type SettlementInputOrder } from "../services/settlement-v2.js";
 
@@ -41,7 +51,7 @@ interface DexOrderBotTrait {
     status: "FILLED" | "CANCELED",
     txHash?: Hex,
   ): Promise<void>;
-  executeTrade(buyOrder: OrderDoc, sellOrder: OrderDoc): Promise<Hex>;
+  executeTrade(buyOrder: OrderDoc, sellOrder: OrderDoc, ...moreSells: OrderDoc[]): Promise<Hex>;
   retryFailSwaps(): Promise<void>;
 }
 
@@ -50,6 +60,10 @@ const DEFAULT_POLL_INTERVAL_MS = 15_000;
 const CHECKPOINT_RETENTION = 500;
 const CHECKPOINT_WINDOW = 50;
 const MAX_MATCHES_PER_TICK = 10;
+/** Order cells whose liveness is checked at once; bounded to go easy on a public RPC node. */
+const LIVENESS_BATCH_SIZE = 8;
+/** One buy plus as many sells as the contract accepts in a settlement. */
+const MAX_SELLS_PER_SETTLEMENT = MAX_ORDERS - 1;
 const RESERVATION_TTL_MS = 5 * 60 * 1_000;
 // Matches the fixed fee rate the UI uses for its own order transactions (see ui/src/lib/dex.ts).
 const SETTLEMENT_FEE_RATE = 1_000n;
@@ -70,8 +84,11 @@ export default class DexOrderBot implements DexOrderBotTrait {
 
   private _pendingPairOrders: OrderDoc[] = [];
   private _health: MatchHealth | undefined;
-  private ticking = false;
-  private pollTimer: ReturnType<typeof setInterval> | undefined;
+  private scanning = false;
+  private matching = false;
+  private scanVerified = false;
+  private pollTimers: ReturnType<typeof setInterval>[] = [];
+  private _stateLock: Promise<unknown> | undefined;
 
   constructor(config: Config, pollInterval: number = config.botPollInterval ?? DEFAULT_POLL_INTERVAL_MS) {
     this.config = config;
@@ -152,39 +169,83 @@ export default class DexOrderBot implements DexOrderBotTrait {
     return this._pendingPairOrders;
   }
 
-  /** Starts the poll loop: scan -> reconcile liveness -> sweep stale reservations -> refresh book -> match. */
+  /**
+   * Starts two independent poll loops, so slow liveness checks or settlements never delay
+   * picking up new orders.
+   */
   start(): void {
-    if (this.pollTimer) return;
+    if (this.pollTimers.length > 0) return;
 
-    const tick = async () => {
-      // A slow tick (RPC stalls, many orders) must not overlap the next one: two concurrent
-      // ticks would race to reserve and settle the same orders.
-      if (this.ticking) return;
-      this.ticking = true;
-      try {
+    for (const cycle of [() => this.runScanCycle(), () => this.runMatchCycle()]) {
+      void cycle();
+      this.pollTimers.push(setInterval(cycle, this.pollInterval));
+    }
+  }
+
+  stop(): void {
+    this.pollTimers.forEach((timer) => clearInterval(timer));
+    this.pollTimers = [];
+  }
+
+  /**
+   * Reorg check -> scan for new orders. Both move the scan cursor, so they stay sequential
+   * in this one loop.
+   */
+  async runScanCycle(): Promise<void> {
+    if (this.scanning) return;
+    this.scanning = true;
+    const started = Date.now();
+    try {
+      // The match cycle re-verifies every time; scanning only needs one success, to stay fast.
+      if (!this.scanVerified) {
         await this.init();
-        await this.detectReorg();
-        await this.scanForPendingOrders();
+        this.scanVerified = true;
+      }
+      await this.detectReorg();
+      const found = await this.scanForPendingOrders();
+      const ms = Date.now() - started;
+      if (found.length > 0) console.info(`DexOrderBot indexed ${found.length} new order(s) (scan took ${ms}ms)`);
+      else if (ms > 3_000) console.info(`DexOrderBot slow scan cycle: ${ms}ms`);
+    } catch (err) {
+      console.error("DexOrderBot scan cycle failed:", err);
+    } finally {
+      this.scanning = false;
+    }
+  }
+
+  /** Reconcile liveness -> sweep stale reservations -> refresh book -> match. */
+  async runMatchCycle(): Promise<void> {
+    // A slow cycle (RPC stalls, many orders) must not overlap the next one: two concurrent
+    // cycles would race to reserve and settle the same orders.
+    if (this.matching) return;
+    this.matching = true;
+    const started = Date.now();
+    try {
+      await this.exclusive(async () => {
+        await this.init();
         await this.sweepTrackedOrders();
         await this.retryFailSwaps();
         await this.refreshPendingPairOrders();
         await this.matchPendingOrders();
-      } catch (err) {
-        console.error("DexOrderBot poll cycle failed:", err);
-      } finally {
-        this.ticking = false;
-      }
-    };
-
-    void tick();
-    this.pollTimer = setInterval(tick, this.pollInterval);
+      });
+      const ms = Date.now() - started;
+      if (ms > 3_000) console.info(`DexOrderBot slow match cycle: ${ms}ms`);
+    } catch (err) {
+      console.error("DexOrderBot match cycle failed:", err);
+    } finally {
+      this.matching = false;
+    }
   }
 
-  stop(): void {
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = undefined;
-    }
+  /**
+   * Runs `task` once every earlier exclusive task has finished. The match cycle and a reorg
+   * rollback use it: the cycle rewrites order statuses from documents it read earlier, which
+   * would undo a rollback applied halfway through it.
+   */
+  private exclusive<T>(task: () => Promise<T>): Promise<T> {
+    const result = (this._stateLock ?? Promise.resolve()).then(task);
+    this._stateLock = result.catch(() => {});
+    return result;
   }
 
   /** Price-time priority: best ASK (lowest price) / best BID (highest price) first, ties broken by chain order. */
@@ -264,6 +325,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
 
     const fromBlock = await this.resolveScanCursor();
     if (fromBlock > safeTip) return [];
+    if (process.env.BOT_DEBUG) console.info(`DexOrderBot scanning blocks ${fromBlock}..${safeTip} (tip ${tip})`);
 
     // Pin the end block's hash before scanning; if it changes mid-scan the range is unreliable.
     const endHash = (await this.client.getHeaderByNumberNoCache(safeTip))?.hash as Hex | undefined;
@@ -352,20 +414,23 @@ export default class DexOrderBot implements DexOrderBotTrait {
     const oldest = checkpoints[checkpoints.length - 1].blockNumber;
     const ancestorBlock = ancestor ?? oldest - 1;
 
-    console.warn(`DexOrderBot detected a reorg: rolling back above block ${ancestorBlock}`);
-    await this.ingestionService.ingest({
-      schemaVersion: 1,
-      eventId: `chain-reorg:${evidence.blockNumber}:${evidence.blockHash}`,
-      occurredAt: new Date().toISOString(),
-      eventType: "chain-reorg",
-      revertedBlockNumber: evidence.blockNumber.toString(),
-      revertedBlockHash: evidence.blockHash as Hex,
-      ancestorBlockNumber: ancestorBlock.toString(),
-      reason: "checkpoint block hash no longer canonical",
-    } as BotEvent);
+    // Waits for a running match cycle to finish, and holds off the next one.
+    await this.exclusive(async () => {
+      console.warn(`DexOrderBot detected a reorg: rolling back above block ${ancestorBlock}`);
+      await this.ingestionService.ingest({
+        schemaVersion: 1,
+        eventId: `chain-reorg:${evidence.blockNumber}:${evidence.blockHash}`,
+        occurredAt: new Date().toISOString(),
+        eventType: "chain-reorg",
+        revertedBlockNumber: evidence.blockNumber.toString(),
+        revertedBlockHash: evidence.blockHash as Hex,
+        ancestorBlockNumber: ancestorBlock.toString(),
+        reason: "checkpoint block hash no longer canonical",
+      } as BotEvent);
 
-    // Rewind only after the backend accepted the rollback, so a failure retries from the same state.
-    await ChainCheckpoint.deleteMany({ blockNumber: { $gt: ancestorBlock } });
+      // Rewind only after the backend accepted the rollback, so a failure retries from the same state.
+      await ChainCheckpoint.deleteMany({ blockNumber: { $gt: ancestorBlock } });
+    });
   }
 
   /** True if the order's cell is still unspent on-chain; reconciles DB state otherwise. */
@@ -398,9 +463,12 @@ export default class DexOrderBot implements DexOrderBotTrait {
    * Builds and submits the settlement tx crossing one BUY against one matching SELL order.
    * No signer needed - the lock script has no signature check, only structural rules.
    */
-  async executeTrade(buyOrder: OrderDoc, sellOrder: OrderDoc): Promise<Hex> {
+  async executeTrade(buyOrder: OrderDoc, sellOrder: OrderDoc, ...moreSells: OrderDoc[]): Promise<Hex> {
     if (buyOrder.orderVersion === 2 || sellOrder.orderVersion === 2) {
-      return this.executeV2Trade(buyOrder, sellOrder);
+      return this.executeV2Trade(buyOrder, sellOrder, ...moreSells);
+    }
+    if (moreSells.length > 0) {
+      throw new AppError(400, "V1 orders can only be settled one buy against one sell");
     }
 
     if (!this.supportedAssetHashes.has(buyOrder.xudtTypeHash as string)) {
@@ -520,12 +588,13 @@ export default class DexOrderBot implements DexOrderBotTrait {
   /**
    * Builds and submits a Smart Contract V2 settlement transaction with witness and treasury accounting.
    */
-  async executeV2Trade(buyOrder: OrderDoc, sellOrder: OrderDoc): Promise<Hex> {
+  async executeV2Trade(buyOrder: OrderDoc, sellOrder: OrderDoc, ...moreSells: OrderDoc[]): Promise<Hex> {
+    const sellOrders = [sellOrder, ...moreSells];
     const marketHash = (buyOrder.marketConfigHash ?? sellOrder.marketConfigHash) as Hex;
     if (!marketHash) {
       throw new AppError(400, "V2 trade requires a market configuration hash");
     }
-    if (buyOrder.direction !== "BID" || sellOrder.direction !== "ASK") {
+    if (buyOrder.direction !== "BID" || sellOrders.some((sell) => sell.direction !== "ASK")) {
       throw new AppError(400, "executeTrade requires a BID (buy) order and an ASK (sell) order");
     }
 
@@ -534,16 +603,12 @@ export default class DexOrderBot implements DexOrderBotTrait {
       throw new AppError(400, `unable to resolve market configuration for ${marketHash}`);
     }
 
-    const buyV2 = this.toDexV2Order(buyOrder);
-    const sellV2 = this.toDexV2Order(sellOrder);
-
     const deployment = getDeployment(this.config.ckbNetwork ?? "testnet");
     let baseType: ccc.Script | undefined;
     if (marketInfo.config.base !== NATIVE_ASSET_HASH) {
-      if (sellOrder.typeScript) {
-        baseType = ccc.Script.from(sellOrder.typeScript);
-      } else if (buyOrder.typeScript) {
-        baseType = ccc.Script.from(buyOrder.typeScript);
+      const typed = sellOrders.find((sell) => sell.typeScript) ?? (buyOrder.typeScript ? buyOrder : undefined);
+      if (typed?.typeScript) {
+        baseType = ccc.Script.from(typed.typeScript);
       } else if (deployment?.assets) {
         for (const asset of deployment.assets) {
           const script = ccc.Script.from(getAssetType(deployment, asset.id));
@@ -555,37 +620,25 @@ export default class DexOrderBot implements DexOrderBotTrait {
       }
     }
 
-    const inputOrders: SettlementInputOrder[] = [
-      {
-        order: buyV2,
-        outPoint: {
-          txHash: buyOrder.outPoint!.txHash,
-          index: Number(buyOrder.outPoint!.index),
-        },
-        cellCapacity: BigInt(buyOrder.capacity),
-        ownerLock: buyOrder.ownerLock as ccc.ScriptLike,
-        orderLock: buyOrder.lockScript as ccc.ScriptLike,
-        typeScript: buyOrder.typeScript ? (buyOrder.typeScript as ccc.ScriptLike) : baseType,
-        cellData: (buyOrder.cellData ?? "0x") as Hex,
+    const toInput = (order: OrderDoc): SettlementInputOrder => ({
+      order: this.toDexV2Order(order),
+      outPoint: {
+        txHash: order.outPoint!.txHash,
+        index: Number(order.outPoint!.index),
       },
-      {
-        order: sellV2,
-        outPoint: {
-          txHash: sellOrder.outPoint!.txHash,
-          index: Number(sellOrder.outPoint!.index),
-        },
-        cellCapacity: BigInt(sellOrder.capacity),
-        ownerLock: sellOrder.ownerLock as ccc.ScriptLike,
-        orderLock: sellOrder.lockScript as ccc.ScriptLike,
-        typeScript: sellOrder.typeScript ? (sellOrder.typeScript as ccc.ScriptLike) : baseType,
-        cellData: (sellOrder.cellData ?? "0x") as Hex,
-      },
-    ];
+      cellCapacity: BigInt(order.capacity),
+      ownerLock: order.ownerLock as ccc.ScriptLike,
+      orderLock: order.lockScript as ccc.ScriptLike,
+      typeScript: order.typeScript ? (order.typeScript as ccc.ScriptLike) : baseType,
+      cellData: (order.cellData ?? "0x") as Hex,
+    });
 
-    const takerIndex = BigInt(buyOrder.blockNumber ?? 0) >= BigInt(sellOrder.blockNumber ?? 0) ? 0 : 1;
+    // With one sell, the newer order is the taker. A batch always has the buy as its taker,
+    // which findMatches guarantees by only batching sells that are no newer than the buy.
+    const takerIndex = sellOrders.length > 1 || this.isBuyTaker(buyOrder, sellOrder) ? 0 : 1;
 
-    const settlement = buildV2Settlement({
-      orders: inputOrders,
+    const build = (sells: OrderDoc[]) => buildV2Settlement({
+      orders: [buyOrder, ...sells].map(toInput),
       takerIndex,
       market: marketInfo.config,
       treasuryLock: marketInfo.treasuryLock,
@@ -595,27 +648,44 @@ export default class DexOrderBot implements DexOrderBotTrait {
       xudtCellDeps: this.xudtCellDeps,
     });
 
-    const reservedBuy = await this.reserve(buyOrder._id!);
-    if (!reservedBuy) {
-      throw new AppError(409, `buy order ${buyOrder._id} is no longer LIVE`);
+    // If one leg makes the batch unbuildable (capacity, budget), drop sells from the end until it
+    // builds. The error of the single-sell build is the one the caller's failure handling sees.
+    let included = sellOrders;
+    let settlement: ReturnType<typeof buildV2Settlement> | undefined;
+    while (!settlement) {
+      try {
+        settlement = build(included);
+      } catch (err) {
+        if (included.length === 1) throw err;
+        included = included.slice(0, -1);
+      }
     }
 
-    const reservedSell = await this.reserve(sellOrder._id!);
-    if (!reservedSell) {
-      await this.revertToLive(reservedBuy._id!);
-      throw new AppError(409, `sell order ${sellOrder._id} is no longer LIVE`);
-    }
+    return this.submitSettlement([buyOrder, ...included], settlement.tx);
+  }
 
+  private isBuyTaker(buy: OrderDoc, sell: OrderDoc): boolean {
+    return BigInt(buy.blockNumber ?? 0) >= BigInt(sell.blockNumber ?? 0);
+  }
+
+  /** Reserves every order, submits the settlement and records it; releases them all if it never reaches the pool. */
+  private async submitSettlement(orders: OrderDoc[], tx: ccc.Transaction): Promise<Hex> {
+    const reserved: OrderDoc[] = [];
     try {
-      const [buyStillLive, sellStillLive] = await Promise.all([
-        this.checkOrderLiveness(reservedBuy),
-        this.checkOrderLiveness(reservedSell),
-      ]);
-      if (!buyStillLive || !sellStillLive) {
+      for (const order of orders) {
+        const claimed = await this.reserve(order._id!);
+        if (!claimed) {
+          throw new AppError(409, `${order.direction === "BID" ? "buy" : "sell"} order ${order._id} is no longer LIVE`);
+        }
+        reserved.push(claimed);
+      }
+
+      const stillLive = await Promise.all(reserved.map((order) => this.checkOrderLiveness(order)));
+      if (stillLive.includes(false)) {
         throw new AppError(409, "one of the matched orders was already settled on-chain");
       }
 
-      const txHash = await this.submit(settlement.tx);
+      const txHash = await this.submit(tx);
 
       try {
         await this.ingestionService.ingest({
@@ -623,26 +693,24 @@ export default class DexOrderBot implements DexOrderBotTrait {
           eventId: `settlement-submitted:${txHash}`,
           occurredAt: new Date().toISOString(),
           eventType: "settlement-submitted",
-          orderOutPoints: [
-            { txHash: reservedBuy.outPoint!.txHash as Hex, index: reservedBuy.outPoint!.index.toString() },
-            { txHash: reservedSell.outPoint!.txHash as Hex, index: reservedSell.outPoint!.index.toString() },
-          ],
+          orderOutPoints: reserved.map((order) => (
+            { txHash: order.outPoint!.txHash as Hex, index: order.outPoint!.index.toString() }
+          )),
           settlementTxHash: txHash,
         } as BotEvent);
       } catch (ingestErr) {
+        // The transaction is already in the pool: releasing the orders now would let the bot
+        // build a competing settlement. Track it as pending so reconciliation resolves it.
         console.error(`settlement ${txHash} submitted but not recorded; tracking directly`, ingestErr);
         await Order.updateMany(
-          { _id: { $in: [reservedBuy._id!, reservedSell._id!] } },
+          { _id: { $in: reserved.map((order) => order._id!) } },
           { $set: { status: "PENDING", pendingTxHash: txHash, settlementTxHash: txHash } },
         );
       }
 
       return txHash;
     } catch (err) {
-      await Promise.all([
-        this.revertToLive(reservedBuy._id!),
-        this.revertToLive(reservedSell._id!),
-      ]);
+      await Promise.all(reserved.map((order) => this.revertToLive(order._id!)));
       throw err;
     }
   }
@@ -702,7 +770,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
    * Finds the first exact-match pair (same udtTypeHash + tokenAmount + price, one BUY and
    * one SELL) among `orders`, preferring the oldest order on each side within a match.
    */
-  findMatch(orders: OrderDoc[]): { buy: OrderDoc; sell: OrderDoc } | undefined {
+  findMatch(orders: OrderDoc[]): OrderMatch | undefined {
     return this.findMatches(orders)[0];
   }
 
@@ -712,7 +780,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
    * Quarantined orders and pairs in backoff are skipped, so a pair that keeps failing
    * never hides the other matches.
    */
-  findMatches(orders: OrderDoc[], now: number = Date.now()): Array<{ buy: OrderDoc; sell: OrderDoc }> {
+  findMatches(orders: OrderDoc[], now: number = Date.now()): OrderMatch[] {
     const v1Orders: OrderDoc[] = [];
     const v2Orders: OrderDoc[] = [];
 
@@ -729,7 +797,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
       }
     }
 
-    const pairs: Array<{ buy: OrderDoc; sell: OrderDoc }> = [];
+    const pairs: OrderMatch[] = [];
 
     // V1 matching (exact match on token, amount, and price)
     const groups = new Map<string, { buys: OrderDoc[]; sells: OrderDoc[] }>();
@@ -762,6 +830,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
     for (const { buys, sells } of v2Markets.values()) {
       const taken = new Set<string>();
       for (const buy of buys) {
+        if (this.health.isBuyBackedOff(buy._id!, now)) continue;
         const buyPriceNum = BigInt(buy.priceNum ?? buy.pricePerToken.toString());
         const buyPriceDen = BigInt(buy.priceDen ?? 1);
         const buyRemaining = BigInt(buy.remainingBase ?? buy.remainingAmount);
@@ -786,21 +855,83 @@ export default class DexOrderBot implements DexOrderBotTrait {
           const fillBase = buyRemaining < sellRemaining ? buyRemaining : sellRemaining;
           if (fillBase < buyMinFill || fillBase < sellMinFill) continue;
 
-          // If the buy order is partially filled (buyRemaining > sellRemaining),
-          // verify that the buy cell has enough capacity to fund both its successor order cell
-          // and the token payout cell. If not, this buy order can only be matched as a full fill.
-          if (buyRemaining > sellRemaining && !this.canBuyOrderPartialFill(buy)) {
+          const moreSells = this.collectMoreSells(buy, sell, sells, taken, now);
+
+          // If the buy order would be left partially filled, verify that its cell has enough
+          // capacity to fund both its successor order cell and the token payout cell.
+          // If not, this buy order can only be matched as a full fill.
+          const batchBase = [sell, ...moreSells].reduce((sum, leg) => sum + this.remainingBaseOf(leg), 0n);
+          if (buyRemaining > batchBase && !this.canBuyOrderPartialFill(buy)) {
             continue;
           }
 
-          taken.add(sell._id!);
-          pairs.push({ buy, sell });
+          for (const leg of [sell, ...moreSells]) taken.add(leg._id!);
+          pairs.push(moreSells.length > 0 ? { buy, sell, moreSells } : { buy, sell });
           break; // proceed to next buy
         }
       }
     }
 
     return pairs;
+  }
+
+  /**
+   * The sells, beyond the first, that can fill the rest of `buy` in the same settlement.
+   * `sells` is in price-time order, so every leg but the last is consumed completely.
+   */
+  private collectMoreSells(
+    buy: OrderDoc,
+    first: OrderDoc,
+    sells: OrderDoc[],
+    taken: ReadonlySet<string>,
+    now: number,
+  ): OrderDoc[] {
+    // The contract only lets limit orders be makers, and a batch makes the buy the taker. If the
+    // first sell is newer than the buy it is the taker instead, so it settles on its own.
+    const canBeMaker = (sell: OrderDoc) => sell.kind !== "MARKET" && this.isBuyTaker(buy, sell);
+    if (!canBeMaker(first)) return [];
+    // Falling back to single sells only helps a buy that can be partially filled.
+    if (this.health.isBatchingDisabled(buy._id!, now) && this.canBuyOrderPartialFill(buy)) return [];
+
+    const buyPriceNum = BigInt(buy.priceNum ?? buy.pricePerToken.toString());
+    const buyPriceDen = BigInt(buy.priceDen ?? 1);
+    const nonceOf = (order: OrderDoc) =>
+      order.lockScript?.args ? this.toDexV2Order(order).nonce : order.clientNonce ?? undefined;
+    // The contract rejects a settlement containing the same nonce twice.
+    const nonces = new Set([nonceOf(buy), nonceOf(first)].filter(Boolean));
+
+    const more: OrderDoc[] = [];
+    let unfilled = this.remainingBaseOf(buy) - this.remainingBaseOf(first);
+
+    for (const sell of sells.slice(sells.indexOf(first) + 1)) {
+      if (unfilled <= 0n || more.length + 1 >= MAX_SELLS_PER_SETTLEMENT) break;
+      if (taken.has(sell._id!) || this.health.isPairBlocked(buy._id!, sell._id!, now)) continue;
+
+      const sellPriceNum = BigInt(sell.priceNum ?? sell.pricePerToken.toString());
+      const sellPriceDen = BigInt(sell.priceDen ?? 1);
+      if (buyPriceNum * sellPriceDen < sellPriceNum * buyPriceDen) break; // later sells cost even more
+      // Stop rather than skip, so a newer but better-priced sell keeps its priority.
+      if (!canBeMaker(sell)) break;
+
+      const sellRemaining = this.remainingBaseOf(sell);
+      const fillBase = unfilled < sellRemaining ? unfilled : sellRemaining;
+      if (fillBase < sellRemaining && fillBase < BigInt(sell.minFill ?? 1)) continue;
+
+      const nonce = nonceOf(sell);
+      if (nonce) {
+        if (nonces.has(nonce)) continue;
+        nonces.add(nonce);
+      }
+
+      more.push(sell);
+      unfilled -= fillBase;
+    }
+
+    return more;
+  }
+
+  private remainingBaseOf(order: OrderDoc): bigint {
+    return BigInt(order.remainingBase ?? order.remainingAmount.toString());
   }
 
   private get health(): MatchHealth {
@@ -839,7 +970,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
       const pendingTx = await this.client.getTransaction(order.pendingTxHash as Hex);
 
       if (pendingTx?.status === "committed") {
-        const recorded = await this.confirmTrade(order, pendingTx);
+        const recorded = await this.recordSettlement(order.pendingTxHash as Hex, pendingTx);
         // A leg that lost its counterpart (released, or reconciled separately) can never finish.
         if (!recorded && expired(order)) await this.revertToLive(order._id!);
         continue;
@@ -865,56 +996,77 @@ export default class DexOrderBot implements DexOrderBotTrait {
     }
   }
 
-  /** Resolves both legs of a confirmed settlement as FILLED and records the trade. */
-  private async confirmTrade(order: OrderDoc, pendingTx: Awaited<ReturnType<ccc.Client["getTransaction"]>>): Promise<boolean> {
-    const counterpart = await Order.findOne({
-      pendingTxHash: order.pendingTxHash,
-      _id: { $ne: order._id },
-    });
-    if (!counterpart) {
-      // The other leg isn't visible yet (e.g. a replica lag) - retry next tick.
-      return false;
+  /**
+   * Records a committed settlement as one trade per buy/sell leg. Safe to repeat: legs already
+   * recorded are ignored, so an interrupted batch is completed on a later tick.
+   * Returns false when the orders needed to describe it are not all known.
+   */
+  private async recordSettlement(
+    txHash: Hex,
+    settlement: NonNullable<Awaited<ReturnType<ccc.Client["getTransaction"]>>>,
+  ): Promise<boolean> {
+    if (!settlement.transaction || settlement.blockNumber === undefined || !settlement.blockHash) return false;
+
+    // Makers are filled in input order, so the inputs define how the amounts were split.
+    const spentIds = (settlement.transaction.inputs ?? []).map(
+      (input) => `${input.previousOutput.txHash}:${input.previousOutput.index}`,
+    );
+    const found = new Map((await Order.find({ _id: { $in: spentIds } })).map((order) => [order._id!, order]));
+    const orders = spentIds.flatMap((id) => found.get(id) ?? []);
+    const buys = orders.filter((order) => order.direction === "BID");
+    const sells = orders.filter((order) => order.direction === "ASK");
+    // One side must be a single order (the taker) matched against every order on the other.
+    if (Math.min(buys.length, sells.length) !== 1) return false;
+    // Splitting the amounts correctly needs every order spent. Other inputs (e.g. a matcher paying
+    // the fee itself) are irrelevant, but an order we don't know about is not.
+    for (const [i, input] of settlement.transaction.inputs.entries()) {
+      if (found.has(spentIds[i])) continue;
+      const cell = await this.client.getCell(input.previousOutput);
+      if (!cell || this.isDexOrderLock(cell.cellOutput.lock)) return false;
     }
 
-    const buyOrder = order.direction === "BID" ? order : counterpart;
-    const sellOrder = order.direction === "BID" ? counterpart : order;
-    const txHash = order.pendingTxHash as Hex;
+    const single = buys.length === 1 ? buys[0] : sells[0];
+    const others = buys.length === 1 ? sells : buys;
+    let unfilled = this.remainingBaseOf(single);
 
-    if (!pendingTx?.transaction || pendingTx.blockNumber === undefined) return false;
+    for (const other of others) {
+      const otherRemaining = this.remainingBaseOf(other);
+      const tradedAmount = unfilled < otherRemaining ? unfilled : otherRemaining;
+      unfilled -= tradedAmount;
+      const buyOrder = single.direction === "BID" ? single : other;
+      const sellOrder = single.direction === "BID" ? other : single;
+      const price = executionPrice(settlement.transaction.witnesses?.[0] as Hex | undefined, spentIds, buyOrder, sellOrder);
+      if (price === undefined) return false;
 
-    const buyRemaining = BigInt(buyOrder.remainingBase ?? buyOrder.remainingAmount);
-    const sellRemaining = BigInt(sellOrder.remainingBase ?? sellOrder.remainingAmount);
-    const tradedAmount = buyRemaining < sellRemaining ? buyRemaining : sellRemaining;
-
-    await this.emit({
-      schemaVersion: 1,
-      eventId: `trade-confirmed:${txHash}:${pendingTx.blockHash}`,
-      occurredAt: new Date().toISOString(),
-      transactionHash: txHash,
-      blockNumber: pendingTx.blockNumber.toString(),
-      blockHash: pendingTx.blockHash,
-      eventType: "trade-confirmed",
-      buyOrderOutPoint: {
-        txHash: buyOrder.outPoint!.txHash as Hex,
-        index: buyOrder.outPoint!.index.toString(),
-      },
-      sellOrderOutPoint: {
-        txHash: sellOrder.outPoint!.txHash as Hex,
-        index: sellOrder.outPoint!.index.toString(),
-      },
-      trade: {
-        settlementTxHash: txHash,
-        buyerLockHash: buyOrder.ownerLockHash as Hex,
-        sellerLockHash: sellOrder.ownerLockHash as Hex,
-        xudtTypeHash: sellOrder.xudtTypeHash as Hex,
-        tokenAmount: tradedAmount.toString(),
-        price: sellOrder.pricePerToken.toString(),
-        paidCapacity: sellOrder.pricePerToken.toString(),
-        confirmedAtBlock: pendingTx.blockNumber.toString(),
-      },
-    } as BotEvent);
-    // Not yet buried deep enough counts as handled: it is simply retried on a later tick.
+      // Not yet buried deep enough counts as handled: it is simply retried on a later tick.
+      await this.emit({
+        schemaVersion: 1,
+        eventId: `trade-confirmed:${txHash}:${settlement.blockHash}:${buyOrder._id}:${sellOrder._id}`,
+        occurredAt: new Date().toISOString(),
+        transactionHash: txHash,
+        blockNumber: settlement.blockNumber.toString(),
+        blockHash: settlement.blockHash,
+        eventType: "trade-confirmed",
+        buyOrderOutPoint: { txHash: buyOrder.outPoint!.txHash as Hex, index: buyOrder.outPoint!.index.toString() },
+        sellOrderOutPoint: { txHash: sellOrder.outPoint!.txHash as Hex, index: sellOrder.outPoint!.index.toString() },
+        trade: {
+          settlementTxHash: txHash,
+          buyerLockHash: buyOrder.ownerLockHash as Hex,
+          sellerLockHash: sellOrder.ownerLockHash as Hex,
+          xudtTypeHash: sellOrder.xudtTypeHash as Hex,
+          tokenAmount: tradedAmount.toString(),
+          price,
+          paidCapacity: price,
+          confirmedAtBlock: settlement.blockNumber.toString(),
+        },
+      } as BotEvent);
+    }
     return true;
+  }
+
+  private isDexOrderLock(lock: { codeHash: string; hashType: string }): boolean {
+    return [this.config.dexOrderLockScript, this.v1Script].some(
+      (script) => script?.codeHash === lock.codeHash && script.hashType === lock.hashType);
   }
 
   /** Ingests an event; "not buried deep enough yet" is expected and simply retried next tick. */
@@ -932,15 +1084,39 @@ export default class DexOrderBot implements DexOrderBotTrait {
     const live = new Set(this._pendingPairOrders.map((order) => order._id!));
     this.health.prune(live);
 
-    for (const { buy, sell } of this.findMatches(this._pendingPairOrders).slice(0, MAX_MATCHES_PER_TICK)) {
+    for (const { buy, sell, moreSells = [] } of this.findMatches(this._pendingPairOrders).slice(0, MAX_MATCHES_PER_TICK)) {
       try {
-        const txHash = await this.executeTrade(buy, sell);
+        const txHash = await this.executeTrade(buy, sell, ...moreSells);
         this.health.recordSuccess(buy._id!, sell._id!);
-        console.info(`DexOrderBot matched buy ${buy._id} with sell ${sell._id}: ${txHash}`);
+        const offered = moreSells.length > 0 ? ` and up to ${moreSells.length} more sell(s)` : "";
+        console.info(`DexOrderBot matched buy ${buy._id} with sell ${sell._id}${offered}: ${txHash}`);
       } catch (err) {
-        await this.handleMatchFailure(buy, sell, err);
+        if (moreSells.length > 0) {
+          await this.handleBatchFailure(buy, [sell, ...moreSells], err);
+        } else {
+          await this.handleMatchFailure(buy, sell, err);
+        }
       }
     }
+  }
+
+  /**
+   * A failed batch cannot be blamed on one leg, so no sell is penalized. A buy that can be partially
+   * filled retries one sell at a time; one that cannot keeps batching, after a growing delay.
+   */
+  private async handleBatchFailure(buy: OrderDoc, sells: OrderDoc[], err: unknown): Promise<void> {
+    let fallback: string;
+    if (this.canBuyOrderPartialFill(buy)) {
+      this.health.disableBatching(buy._id!);
+      fallback = "falling back to single matches";
+    } else {
+      fallback = `retrying the batch in ${this.health.recordBatchFailure(buy._id!)}ms or later`;
+    }
+    const code = err instanceof AppError ? err.code : undefined;
+    if (code === "ORDER_SPENT" || code === "COMPETING_SETTLEMENT") {
+      await Promise.allSettled([buy, ...sells].map((order) => this.checkOrderLiveness(order)));
+    }
+    console.error(`DexOrderBot batch settlement for buy ${buy._id} failed; ${fallback}:`, err);
   }
 
   /** One failed pair must only penalize itself (or its provably unsettleable order), never the book. */
@@ -1132,8 +1308,14 @@ export default class DexOrderBot implements DexOrderBotTrait {
   /** Re-checks tracked LIVE/RESERVED orders for cancellations or fills made outside executeTrade. */
   private async sweepTrackedOrders(): Promise<void> {
     const tracked = await Order.find({ status: { $in: ["LIVE", "RESERVED"] } });
-    for (const order of tracked) {
-      await this.checkOrderLiveness(order);
+    for (let start = 0; start < tracked.length; start += LIVENESS_BATCH_SIZE) {
+      const batch = tracked.slice(start, start + LIVENESS_BATCH_SIZE);
+      const cells = await Promise.all(batch.map((order) => this.client.getCellLive(order.outPoint!, false)));
+      // Only the lookups run in parallel. Spent orders are reconciled one at a time, because
+      // two of them can belong to the same settlement.
+      for (const [i, order] of batch.entries()) {
+        if (!cells[i]) await this.reconcileSpentOrder(order);
+      }
     }
   }
 
@@ -1191,7 +1373,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
       if (!isTimedRefund) {
         // Settled by another matcher (or a replaced transaction of ours): record it as a trade
         // through ingestion so it is chain-verified and buried before the orders turn FILLED.
-        await this.confirmExternalSettlement(spendingTx);
+        await this.recordSettlement(spendingTx.transaction.hash() as Hex, spendingTx);
         return;
       }
     }
@@ -1210,48 +1392,6 @@ export default class DexOrderBot implements DexOrderBotTrait {
       eventType: "order-cancelled",
       outPoint: { txHash: order.outPoint!.txHash as Hex, index: order.outPoint!.index.toString() },
       cancelledByTxHash: spendingTxHash,
-    } as BotEvent);
-  }
-
-  /** Emits trade-confirmed for a committed settlement that consumed two orders we track. */
-  private async confirmExternalSettlement(
-    spendingTx: NonNullable<Awaited<ReturnType<ccc.Client["getTransaction"]>>>,
-  ): Promise<void> {
-    if (spendingTx.blockNumber === undefined || !spendingTx.blockHash) return;
-
-    const spentIds = spendingTx.transaction.inputs.map(
-      (input) => `${input.previousOutput.txHash}:${input.previousOutput.index}`,
-    );
-    const orders = await Order.find({ _id: { $in: spentIds } });
-    const buyOrder = orders.find((candidate) => candidate.direction === "BID");
-    const sellOrder = orders.find((candidate) => candidate.direction === "ASK");
-    if (!buyOrder || !sellOrder) return; // the counterpart is unknown to us; nothing safe to record
-
-    const txHash = spendingTx.transaction.hash() as Hex;
-    const buyRemaining = BigInt(buyOrder.remainingBase ?? buyOrder.remainingAmount);
-    const sellRemaining = BigInt(sellOrder.remainingBase ?? sellOrder.remainingAmount);
-    const tradedAmount = buyRemaining < sellRemaining ? buyRemaining : sellRemaining;
-
-    await this.emit({
-      schemaVersion: 1,
-      eventId: `trade-confirmed:${txHash}:${spendingTx.blockHash}`,
-      occurredAt: new Date().toISOString(),
-      transactionHash: txHash,
-      blockNumber: spendingTx.blockNumber.toString(),
-      blockHash: spendingTx.blockHash,
-      eventType: "trade-confirmed",
-      buyOrderOutPoint: { txHash: buyOrder.outPoint!.txHash as Hex, index: buyOrder.outPoint!.index.toString() },
-      sellOrderOutPoint: { txHash: sellOrder.outPoint!.txHash as Hex, index: sellOrder.outPoint!.index.toString() },
-      trade: {
-        settlementTxHash: txHash,
-        buyerLockHash: buyOrder.ownerLockHash as Hex,
-        sellerLockHash: sellOrder.ownerLockHash as Hex,
-        xudtTypeHash: sellOrder.xudtTypeHash as Hex,
-        tokenAmount: tradedAmount.toString(),
-        price: sellOrder.pricePerToken.toString(),
-        paidCapacity: sellOrder.pricePerToken.toString(),
-        confirmedAtBlock: spendingTx.blockNumber.toString(),
-      },
     } as BotEvent);
   }
 

@@ -387,3 +387,86 @@ test("findMatches ignores V2 orders with insufficient cost budget (< 31 CKB)", (
   assert.equal(matches[0].buy._id, "v2-buy-valid");
   assert.equal(matches[0].sell._id, "v2-sell-valid");
 });
+
+function v2Doc(id: string, direction: "BID" | "ASK", base: number, price: number, block: number, extra: Record<string, unknown> = {}) {
+  return {
+    _id: id, direction, orderVersion: 2, marketConfigHash: MARKET_CONFIG_HASH,
+    remainingBase: String(base), remainingAmount: String(base),
+    priceNum: String(price), priceDen: "1", pricePerToken: String(price),
+    minFill: "100", blockNumber: String(block), txIndex: "0",
+    ...extra,
+  } as unknown as OrderDoc;
+}
+
+const legs = (bot: DexOrderBot, orders: OrderDoc[]) =>
+  bot.findMatches(orders).map(({ buy, sell, moreSells = [] }) => [buy._id, sell, ...moreSells].map((o) => typeof o === "string" ? o : o!._id));
+
+test("findMatches fills one buy from several resting sells, best price first", () => {
+  const orders = [
+    v2Doc("s52", "ASK", 400, 52, 3), v2Doc("s50", "ASK", 300, 50, 2), v2Doc("s51", "ASK", 300, 51, 1),
+    v2Doc("s53", "ASK", 400, 53, 4), v2Doc("buy", "BID", 800, 55, 10),
+  ];
+  // s52 is only partly needed; s53 is left over.
+  assert.deepEqual(legs(bareBot(), orders), [["buy", "s50", "s51", "s52"]]);
+});
+
+test("findMatches stops a batch at the price limit and at a sell newer than the buy", () => {
+  const priced = [v2Doc("a", "ASK", 200, 50, 1), v2Doc("b", "ASK", 200, 60, 2), v2Doc("buy", "BID", 800, 55, 10)];
+  assert.deepEqual(legs(bareBot(), priced), [["buy", "a"]]);
+
+  const newer = [
+    v2Doc("a", "ASK", 200, 50, 1), v2Doc("newer", "ASK", 200, 51, 11),
+    v2Doc("c", "ASK", 200, 52, 2), v2Doc("buy", "BID", 800, 55, 10),
+  ];
+  assert.deepEqual(legs(bareBot(), newer), [["buy", "a"]]);
+});
+
+test("findMatches caps a batch at the contract limit and gives leftover sells to the next buy", () => {
+  const sells = Array.from({ length: 18 }, (_, i) => v2Doc(`s${i}`, "ASK", 100, 50, i + 1));
+  const matches = legs(bareBot(), [...sells, v2Doc("big", "BID", 5000, 55, 100), v2Doc("next", "BID", 5000, 54, 101)]);
+  assert.deepEqual(matches.map((match) => [match[0], match.length - 1]), [["big", 15], ["next", 3]]);
+});
+
+test("findMatches lets a buy that cannot partially fill batch only up to a full fill", () => {
+  const sells = [v2Doc("a", "ASK", 400, 50, 1), v2Doc("b", "ASK", 400, 50, 2)];
+  const tight = { capacity: "1" };
+  assert.deepEqual(legs(bareBot(), [...sells, v2Doc("buy", "BID", 800, 55, 10, tight)]), [["buy", "a", "b"]]);
+  assert.deepEqual(legs(bareBot(), [...sells, v2Doc("buy", "BID", 900, 55, 10, tight)]), []);
+});
+
+test("a failed batch penalizes no order and retries the buy one sell at a time", async () => {
+  const orders = [v2Doc("a", "ASK", 400, 50, 1), v2Doc("b", "ASK", 400, 50, 2), v2Doc("buy", "BID", 800, 55, 10)];
+  const attempts: string[][] = [];
+  const bot = bareBot({
+    _pendingPairOrders: orders,
+    executeTrade: async (...legs: OrderDoc[]) => { attempts.push(legs.map((o) => o._id!)); throw new Error("rejected"); },
+  });
+  await (bot as any).matchPendingOrders();
+  await (bot as any).matchPendingOrders();
+  assert.deepEqual(attempts, [["buy", "a", "b"], ["buy", "a"]]);
+});
+
+test("a buy that can only be filled by a batch retries the batch after a growing delay", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const orders = [
+    v2Doc("a", "ASK", 400, 50, 1), v2Doc("b", "ASK", 400, 50, 2),
+    v2Doc("buy", "BID", 800, 55, 10, { capacity: "1" }),
+  ];
+  const attempts: string[][] = [];
+  const bot = bareBot({
+    _pendingPairOrders: orders,
+    executeTrade: async (...legs: OrderDoc[]) => { attempts.push(legs.map((o) => o._id!)); throw new Error("rejected"); },
+  });
+  const tickAfter = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await (bot as any).matchPendingOrders();
+    return attempts.length;
+  };
+
+  assert.equal(await tickAfter(0), 1);
+  assert.equal(await tickAfter(4_999), 1); // still backing off
+  assert.equal(await tickAfter(1), 2);
+  assert.equal(await tickAfter(9_999), 2); // the second delay is twice as long
+  assert.equal(await tickAfter(1), 3);
+  assert.deepEqual(attempts, Array(3).fill(["buy", "a", "b"]));
+});
