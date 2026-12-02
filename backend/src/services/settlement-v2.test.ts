@@ -429,3 +429,50 @@ test("buyer payout cell includes unspent capacity refund matching smart contract
   assert.ok(buyerPayout.capacity > 61_0000_0000n); // Much larger than bare minimum cell capacity
 });
 
+
+function batchFixture(sellBases: bigint[], prices: bigint[], buyBase: bigint) {
+  const base: DexV2Order = {
+    side: "SELL", kind: "LIMIT", owner: DUMMY_HASH_4, market: DUMMY_HASH_2, nonce: DUMMY_HASH_3,
+    priceNum: 60n, priceDen: 1n, initialBase: buyBase, remainingBase: buyBase, remainingOffer: buyBase * 60n,
+    feeReserve: buyBase * 60n / 500n, costBudget: 50_000_000_000n, maxNetworkFee: 10_000_000n,
+    maxRefundFee: 5_000_000n, refundAfter: 0n, minFill: 100n,
+  };
+  const orders: SettlementInputOrder[] = [
+    { ...base, side: "BUY" as const },
+    ...sellBases.map((amount, i) => ({
+      ...base, priceNum: prices[i], initialBase: amount, remainingBase: amount, remainingOffer: amount, feeReserve: 0n,
+    })),
+  ].map((order, i) => ({
+    order,
+    outPoint: { txHash: `0x${String(i + 1).padStart(64, "0")}`, index: 0 },
+    cellCapacity: 2_000_0000_0000n,
+    ownerLock: { codeHash: DUMMY_HASH_1, hashType: "type", args: `0x${(i + 10).toString(16).padStart(2, "0")}` },
+    typeScript: { codeHash: DUMMY_HASH_1, hashType: "type", args: "0x99" },
+    cellData: "0x" as Hex,
+  }));
+  return {
+    orders, takerIndex: 0, market: mockMarket, treasuryLock,
+    dexOrderLock: { codeHash: DUMMY_HASH_2, hashType: "type" as const, args: "0x" },
+    dexOrderLockCellDep: dummyCellDep, marketConfigCellDep: dummyCellDep, xudtCellDeps: [dummyCellDep],
+  };
+}
+
+test("buildV2Settlement fills several makers at their own prices and leaves the last one partial", () => {
+  const params = batchFixture([300n, 300n, 400n], [50n, 51n, 52n], 800n);
+  const { tx, fills, totalFees } = buildV2Settlement(params);
+
+  assert.deepEqual(fills.map((fill) => [fill.base, fill.quote]), [
+    [800n, 40_700n], [300n, 15_000n], [300n, 15_300n], [200n, 10_400n],
+  ]);
+  // Each maker pays 10 bps rounded down on its own leg; the taker pays 20 bps on the total.
+  assert.equal(totalFees, 15n + 15n + 10n + 81n);
+  assert.deepEqual(fills.map((fill) => fill.successor !== 0xffffffff), [false, false, false, true]);
+
+  const inputCapacity = params.orders.reduce((sum, order) => sum + order.cellCapacity, 0n);
+  const outputCapacity = tx.outputs.reduce((sum, output) => sum + output.capacity, 0n);
+  assert.equal(inputCapacity - outputCapacity, fills.reduce((sum, fill) => sum + fill.networkFee, 0n));
+});
+
+test("buildV2Settlement rejects makers left over after the taker is filled", () => {
+  assert.throws(() => buildV2Settlement(batchFixture([800n, 100n], [50n, 50n], 800n)), /must be positive/);
+});

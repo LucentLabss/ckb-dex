@@ -12,6 +12,7 @@ import {
   INDEX_NONE,
   NATIVE_ASSET_HASH,
   BPS,
+  MAX_ORDERS,
 } from "../utils/dex-v2-codec.js";
 import { Hex, Script } from "../types/index.js";
 import AppError from "./error.js";
@@ -67,37 +68,49 @@ export function buildV2Settlement(params: BuildSettlementParams): BuiltSettlemen
     throw new AppError(400, `invalid taker index: ${takerIndex}`);
   }
 
-  const taker = orders[takerIndex];
-  const makerIndex = takerIndex === 0 ? 1 : 0;
-  const maker = orders[makerIndex];
+  if (n > MAX_ORDERS) {
+    throw new AppError(400, `settlement supports at most ${MAX_ORDERS} orders`);
+  }
 
-  if (taker.order.side === maker.order.side) {
+  const taker = orders[takerIndex];
+  if (orders.some((o, i) => i !== takerIndex && o.order.side === taker.order.side)) {
     throw new AppError(400, "taker and maker cannot be on the same side");
   }
 
-  // Determine fill base amount
-  const fillBase = taker.order.remainingBase < maker.order.remainingBase
-    ? taker.order.remainingBase
-    : maker.order.remainingBase;
-
-  if (fillBase <= 0n) {
-    throw new AppError(400, "fill base quantity must be positive");
-  }
-
-  // Maker sets execution price in order book crossing
-  // If maker is SELL: quote = ceil(fillBase * maker.priceNum / maker.priceDen)
-  // If maker is BUY:  quote = fillBase * maker.priceNum / maker.priceDen
-  const fillQuote = maker.order.side === "SELL"
-    ? ceilDiv(fillBase * maker.order.priceNum, maker.order.priceDen)
-    : (fillBase * maker.order.priceNum) / maker.order.priceDen;
-
-  // Calculate fees
+  // Every other order is a maker. They are filled in input order (the caller sorts them best
+  // price first), so each must be fully consumed before the next one is touched.
   const makerFeeRate = BigInt(market.makerBps);
   const takerFeeRate = BigInt(market.takerBps);
+  const executions = orders.map(() => ({ base: 0n, quote: 0n, fee: 0n }));
+  let takerBaseLeft = taker.order.remainingBase;
+  let takerQuote = 0n;
+  let makerFees = 0n;
 
-  const makerFee = (fillQuote * makerFeeRate) / BPS;
-  const takerFee = (fillQuote * takerFeeRate) / BPS;
-  const totalFees = makerFee + takerFee;
+  for (let i = 0; i < n; i++) {
+    if (i === takerIndex) continue;
+    const maker = orders[i].order;
+    const base = takerBaseLeft < maker.remainingBase ? takerBaseLeft : maker.remainingBase;
+    if (base <= 0n) {
+      throw new AppError(400, "fill base quantity must be positive");
+    }
+    // Each maker sets its own execution price.
+    // If maker is SELL: quote = ceil(base * maker.priceNum / maker.priceDen)
+    // If maker is BUY:  quote = base * maker.priceNum / maker.priceDen
+    const quote = maker.side === "SELL"
+      ? ceilDiv(base * maker.priceNum, maker.priceDen)
+      : (base * maker.priceNum) / maker.priceDen;
+    // Maker fees round down per execution; the taker's fee is charged once on its total.
+    const fee = (quote * makerFeeRate) / BPS;
+
+    executions[i] = { base, quote, fee };
+    takerBaseLeft -= base;
+    takerQuote += quote;
+    makerFees += fee;
+  }
+
+  const takerFee = (takerQuote * takerFeeRate) / BPS;
+  executions[takerIndex] = { base: taker.order.remainingBase - takerBaseLeft, quote: takerQuote, fee: takerFee };
+  const totalFees = makerFees + takerFee;
 
   const isQuoteNative = market.quote === NATIVE_ASSET_HASH;
 
@@ -152,7 +165,7 @@ export function buildV2Settlement(params: BuildSettlementParams): BuiltSettlemen
     const ord = orders[i].order;
     const inputOrder = orders[i];
 
-    const fee = isTaker ? takerFee : makerFee;
+    const { base: fillBase, quote: fillQuote, fee } = executions[i];
     const storageShare = baseStorageShare + (isTaker ? remainderStorageShare : 0n);
     const networkFee = ord.maxNetworkFee < DEFAULT_FEE_SHARE ? ord.maxNetworkFee : DEFAULT_FEE_SHARE;
     const cost = networkFee + storageShare;

@@ -18,6 +18,7 @@ export interface ChainTransaction {
   txIndex?: bigint;
   inputs: Array<{ txHash: Hex; index: string }>;
   outputs: ChainOutput[];
+  witnesses?: Hex[];
   /** Lock hashes of the cells this transaction consumes, in input order. */
   inputLockHashes: Hex[];
 }
@@ -79,6 +80,7 @@ export class CkbChainReader implements ChainReader {
         capacity: output.capacity,
         data: (tx.outputsData[index] ?? "0x") as Hex,
       })),
+      witnesses: tx.witnesses as Hex[],
       inputLockHashes,
     };
   }

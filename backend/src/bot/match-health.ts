@@ -13,6 +13,8 @@ interface PairState {
 export class MatchHealth {
   private readonly quarantinedOrders = new Map<string, number>();
   private readonly pairs = new Map<string, PairState>();
+  private readonly unbatchedBuys = new Map<string, number>();
+  private readonly batchBackoffs = new Map<string, PairState>();
 
   static pairKey(buyId: string, sellId: string): string {
     return `${buyId}|${sellId}`;
@@ -47,7 +49,29 @@ export class MatchHealth {
     return state !== undefined && state.until > now;
   }
 
+  /** After a failed batch, match this buy one sell at a time so the pair backoff can isolate the culprit. */
+  disableBatching(buyId: string, ms: number = MAX_PAIR_BACKOFF_MS, now: number = Date.now()): void {
+    this.unbatchedBuys.set(buyId, now + ms);
+  }
+
+  isBatchingDisabled(buyId: string, now: number = Date.now()): boolean {
+    return (this.unbatchedBuys.get(buyId) ?? 0) > now;
+  }
+
+  /** Exponential backoff for a buy that can only settle as a batch, so cannot fall back to single sells. */
+  recordBatchFailure(buyId: string, now: number = Date.now()): number {
+    const failures = (this.batchBackoffs.get(buyId)?.failures ?? 0) + 1;
+    const delay = Math.min(BASE_PAIR_BACKOFF_MS * 2 ** (failures - 1), MAX_PAIR_BACKOFF_MS);
+    this.batchBackoffs.set(buyId, { failures, until: now + delay });
+    return delay;
+  }
+
+  isBuyBackedOff(buyId: string, now: number = Date.now()): boolean {
+    return (this.batchBackoffs.get(buyId)?.until ?? 0) > now;
+  }
+
   recordSuccess(buyId: string, sellId: string): void {
+    this.batchBackoffs.delete(buyId);
     this.pairs.delete(MatchHealth.pairKey(buyId, sellId));
   }
 
@@ -55,6 +79,13 @@ export class MatchHealth {
   prune(liveOrderIds: ReadonlySet<string>, now: number = Date.now()): void {
     for (const [id, until] of this.quarantinedOrders) {
       if (until <= now || !liveOrderIds.has(id)) this.quarantinedOrders.delete(id);
+    }
+    for (const [id, until] of this.unbatchedBuys) {
+      if (until <= now || !liveOrderIds.has(id)) this.unbatchedBuys.delete(id);
+    }
+    // The failure count outlives the delay for as long as the buy is live, so the delay keeps growing.
+    for (const [id, state] of this.batchBackoffs) {
+      if (state.until <= now && !liveOrderIds.has(id)) this.batchBackoffs.delete(id);
     }
     for (const [key, state] of this.pairs) {
       const [buyId, sellId] = key.split("|");

@@ -12,7 +12,7 @@ import type {
 } from "../schemas/bot-events.js";
 import type { OrderDocument } from "../models/order.js";
 import { decodeDexOrderArgs } from "../utils/dex-order-args.js";
-import { decodeDexV2Order, ORDER_ARGS_LEN } from "../utils/dex-v2-codec.js";
+import { decodeDexV2Order, decodeDexV2SettlementWitness, ORDER_ARGS_LEN } from "../utils/dex-v2-codec.js";
 import { toBuffer } from "../utils/shared.js";
 import type { Hex } from "../types/index.js";
 
@@ -182,6 +182,33 @@ async function verifySettlementSubmitted(event: SettlementSubmittedEvent, v: Cha
   }
 }
 
+type PricedOrder = Pick<OrderDocument, "_id" | "pricePerToken" | "orderVersion">;
+
+/**
+ * The price one buy/sell leg actually executed at. V2 pays the maker's price, and only the
+ * settlement witness says which order was the taker. V1 prices are equal on both sides.
+ * Undefined when a V2 witness cannot show which side of this leg was the taker.
+ */
+export function executionPrice(
+  witness: Hex | undefined,
+  inputIds: string[],
+  buy: PricedOrder,
+  sell: PricedOrder,
+): string | undefined {
+  if (buy.orderVersion !== 2 && sell.orderVersion !== 2) return sell.pricePerToken;
+  if (!witness) return undefined;
+  try {
+    const lock = ccc.WitnessArgs.fromBytes(witness).lock;
+    if (!lock) return undefined;
+    const takerId = inputIds[decodeDexV2SettlementWitness(lock as Hex).takerIndex];
+    if (takerId === buy._id) return sell.pricePerToken;
+    if (takerId === sell._id) return buy.pricePerToken;
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function verifyTradeConfirmed(event: TradeConfirmedEvent, v: ChainVerification, load: LoadOrders): Promise<void> {
   if (event.trade.confirmedAtBlock !== event.blockNumber) return reject("confirmed block disagrees with event block");
   const ids = [outPointId(event.buyOrderOutPoint), outPointId(event.sellOrderOutPoint)];
@@ -197,6 +224,9 @@ async function verifyTradeConfirmed(event: TradeConfirmedEvent, v: ChainVerifica
     return reject("settlement does not spend both orders");
   }
 
+  const price = executionPrice(tx.witnesses?.[0], tx.inputs.map((input) => outPointId(input)), buy, sell);
+  if (price === undefined) return reject("settlement witness does not show the execution price");
+
   const isV2 = buy.orderVersion === 2 || sell.orderVersion === 2;
   const matches =
     sameHex(event.trade.buyerLockHash, buy.ownerLockHash) &&
@@ -205,7 +235,7 @@ async function verifyTradeConfirmed(event: TradeConfirmedEvent, v: ChainVerifica
     (isV2
       ? BigInt(event.trade.tokenAmount) <= BigInt(sell.remainingAmount)
       : event.trade.tokenAmount === sell.remainingAmount) &&
-    event.trade.price === sell.pricePerToken;
+    event.trade.price === price;
   if (!matches) return reject("trade fields differ from the matched orders");
 }
 

@@ -51,7 +51,8 @@ export const orderCancelledEventSchema = botEventBaseSchema.extend({
 
 export const settlementSubmittedEventSchema = botEventBaseSchema.extend({
   eventType: z.literal("settlement-submitted"),
-  orderOutPoints: z.array(outPointSchema).length(2),
+  /** Every order the settlement consumes: 2, or up to the contract's 16 for a batch. */
+  orderOutPoints: z.array(outPointSchema).min(2).max(16),
   settlementTxHash: hashSchema,
 });
 
