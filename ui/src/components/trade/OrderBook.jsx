@@ -43,7 +43,7 @@ export default function OrderBook({ onPickPrice }) {
   const shownAsks = asks.slice(0, DEPTH);
   const shownBids = bids.slice(0, DEPTH);
   const maxCum = Math.max(0, shownAsks.at(-1)?.cumAmount ?? 0, shownBids.at(-1)?.cumAmount ?? 0);
-  const symbol = token?.symbol ?? "TOKEN";
+  const symbol = token?.symbol ?? "LUCL";
   const empty = !shownAsks.length && !shownBids.length;
   const centre = stats?.lastPrice ?? mid;
 

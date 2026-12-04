@@ -18,7 +18,19 @@ export default function OrderPanel({ onReview, onDraftReady, priceRequest }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [priceRequest]);
 
-  const symbol = token?.symbol ?? "TOKEN";
+  const symbol = token?.symbol ?? "LUCL";
+  const quoted = quote && !quote.error;
+  const amountField = (
+    <Field
+      label="Amount"
+      suffix={symbol}
+      placeholder="Enter amount"
+      value={values.amount}
+      onChange={setField("amount")}
+      inputMode="decimal"
+      invalid={invalid === "amount"}
+    />
+  );
   const available =
     side === "buy"
       ? balance !== null && fmtCkb(balance)
@@ -63,47 +75,46 @@ export default function OrderPanel({ onReview, onDraftReady, priceRequest }) {
         <form className="order-form" onSubmit={submit}>
           <div>
             {isMarket ? (
-              <Field
-                label="Price"
-                hint={quote && !quote.error && `Slippage ${quote.slippage * 100}%`}
-                suffix={`CKB / ${symbol}`}
-                value={
-                  quote && !quote.error
-                    ? `≈ ${fmtPriceAuto(quote.avgPrice)} (limit ${fmtPriceAuto(Number(quote.limitPrice))})`
-                    : ""
-                }
-                placeholder="Best available market price"
-                readOnly
-                disabled
-              />
+              <>
+                {amountField}
+                {/* Re-quoted from the live book on every keystroke and book update. */}
+                <Field
+                  label="Price"
+                  hint={
+                    quoted &&
+                    `≈ ${fmtPriceAuto(quote.avgPrice)} CKB / ${symbol} · ${quote.slippage * 100}% slippage`
+                  }
+                  suffix="CKB"
+                  value={quoted ? `≈ ${fmtPriceAuto(quote.total)}` : ""}
+                  placeholder={
+                    values.amount.trim() && quote?.error ? "Not enough liquidity" : "Enter an amount to see the price"
+                  }
+                  readOnly
+                  disabled
+                />
+              </>
             ) : (
-              <Field
-                label="Order Price"
-                hint={
-                  marketPrice !== null &&
-                  marketPrice !== undefined && (
-                    <button type="button" onClick={() => setPrice(marketPrice)}>
-                      Market {fmtPriceAuto(marketPrice)}
-                    </button>
-                  )
-                }
-                suffix={`CKB / ${symbol}`}
-                placeholder="Enter order price"
-                value={values.orderPrice}
-                onChange={setField("orderPrice")}
-                inputMode="decimal"
-                invalid={invalid === "orderPrice"}
-              />
+              <>
+                <Field
+                  label="Order Price"
+                  hint={
+                    marketPrice !== null &&
+                    marketPrice !== undefined && (
+                      <button type="button" onClick={() => setPrice(marketPrice)}>
+                        Market {fmtPriceAuto(marketPrice)}
+                      </button>
+                    )
+                  }
+                  suffix={`CKB / ${symbol}`}
+                  placeholder="Enter order price"
+                  value={values.orderPrice}
+                  onChange={setField("orderPrice")}
+                  inputMode="decimal"
+                  invalid={invalid === "orderPrice"}
+                />
+                {amountField}
+              </>
             )}
-            <Field
-              label="Amount"
-              suffix={symbol}
-              placeholder="Enter amount"
-              value={values.amount}
-              onChange={setField("amount")}
-              inputMode="decimal"
-              invalid={invalid === "amount"}
-            />
           </div>
           <div className="avail plain">
             Available <span>{available || "-"}</span>
@@ -118,18 +129,17 @@ export default function OrderPanel({ onReview, onDraftReady, priceRequest }) {
         </form>
       ) : (
         <>
-          <Field
-            label={isMarket ? "Price" : "Order Price"}
-            suffix="CKB"
-            placeholder={isMarket ? "Best available market price" : "Enter order price"}
-            disabled
-          />
-          <Field
-            label="Amount"
-            suffix={symbol}
-            placeholder="Enter amount"
-            disabled
-          />
+          {isMarket ? (
+            <>
+              <Field label="Amount" suffix={symbol} placeholder="Enter amount" disabled />
+              <Field label="Price" suffix="CKB" placeholder="Enter an amount to see the price" disabled />
+            </>
+          ) : (
+            <>
+              <Field label="Order Price" suffix="CKB" placeholder="Enter order price" disabled />
+              <Field label="Amount" suffix={symbol} placeholder="Enter amount" disabled />
+            </>
+          )}
           <div className="avail plain">
             Available <span>-</span>
           </div>

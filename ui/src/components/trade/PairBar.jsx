@@ -10,7 +10,7 @@ const STATUS_TEXT = {
 
 export default function PairBar() {
   const { status, token, stats, marketPrice, bestBid, bestAsk } = useMarket();
-  const symbol = token?.symbol ?? "xUDT";
+  const symbol = token?.symbol ?? "LUCL";
   const tone = !stats ? "" : stats.change > 0 ? "up" : stats.change < 0 ? "down" : "";
 
   return (

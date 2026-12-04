@@ -189,7 +189,7 @@
       "assets": [
         {
           "id": "demo",
-          "symbol": "TOKEN",
+          "symbol": "LUCL",
           "args": "0x81a4bc69515491beae44f47d21b1e4a11c289b6d69a27120cb913ab6955112e400000000"
         }
       ],
