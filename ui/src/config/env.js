@@ -20,7 +20,7 @@ export const WS_URL =
 /** Public testnet RPC by default; the browser talks to it directly (it allows CORS). */
 export const CKB_RPC_URL = env.VITE_CKB_RPC_URL || "https://testnet.ckb.dev";
 
-/** xUDT faucet service (ckb-dex/faucet) behind the "Get TOKEN" button. */
+/** xUDT faucet service (ckb-dex/faucet) behind the "Get LUCL" button. */
 export const FAUCET_URL = env.VITE_FAUCET_URL || DEPLOYED_FAUCET_URL;
 
 /** The manifest has no decimals for the demo token; whole units unless set. */

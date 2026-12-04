@@ -847,3 +847,170 @@ body.modal-open {
   color: var(--mut);
   font-size: 13px;
 }
+
+/* simple mode swap card */
+.swap {
+  width: 100%;
+  max-width: 460px;
+  padding: 20px;
+  border-radius: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+}
+.swap-h {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.swap-h h1 {
+  margin: 0;
+  font-size: 22px;
+}
+.swap-pro-link {
+  padding: 0;
+  font-size: 13px;
+  color: var(--mut);
+}
+.swap-pro-link:hover {
+  color: var(--green);
+}
+.swap-form {
+  display: flex;
+  flex-direction: column;
+}
+.swap-box {
+  background: #0a1a3a;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 14px 16px;
+}
+.swap-box:focus-within {
+  border-color: var(--green);
+}
+.swap-box.invalid {
+  border-color: var(--red);
+}
+.swap-box-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--mut);
+  font-size: 14px;
+}
+.swap-bal {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swap-bal button {
+  padding: 1px 8px;
+  border-radius: 6px;
+  background: #12504b;
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 700;
+}
+.swap-box-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+}
+.swap-box-main input {
+  font-size: 28px;
+  font-weight: 600;
+}
+.swap-asset {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 6px 12px 6px 6px;
+  border-radius: 999px;
+  background: #0d1f45;
+  border: 1px solid var(--line);
+  font-weight: 700;
+}
+.swap-coin {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  font-size: 13px;
+  font-weight: 800;
+}
+.swap-coin.ckb {
+  background: #12d98a;
+  color: #03150e;
+}
+.swap-coin.tok {
+  background: #4f46e5;
+  color: #fff;
+}
+.swap-flip {
+  align-self: center;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin: -12px 0;
+  position: relative;
+  z-index: 1;
+  border-radius: 12px;
+  background: var(--card);
+  border: 4px solid var(--card);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text);
+  font-weight: 700;
+}
+.swap-flip:hover {
+  color: var(--green);
+}
+.swap-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 14px 2px;
+  font-size: 14px;
+}
+.swap-details div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.swap-details dt {
+  color: var(--mut);
+}
+.swap-details dd {
+  margin: 0;
+  text-align: right;
+}
+.swap-warn {
+  margin: 4px 0 0;
+  color: #ffb020;
+}
+.swap-cta {
+  width: 100%;
+}
+.swap-note {
+  margin: 10px 2px 0;
+  color: var(--mut);
+  font-size: 13px;
+}
+.swap-open {
+  margin: 0;
+  color: var(--mut);
+  font-size: 14px;
+  text-align: center;
+}
+.swap-open button {
+  padding: 0;
+  color: var(--green);
+  font-size: 14px;
+}
