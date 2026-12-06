@@ -5,6 +5,7 @@ import App from "./App.jsx";
 import { WalletProvider } from "./context/WalletContext.jsx";
 import { ToastProvider } from "./context/ToastContext.jsx";
 import { MarketProvider } from "./context/MarketContext.jsx";
+import { ModeProvider } from "./context/ModeContext.jsx";
 import StartupGate from "./components/common/StartupGate.jsx";
 import { verifyChain } from "./services/ckb/client.js";
 import "@fontsource-variable/dm-sans";
@@ -20,7 +21,9 @@ ReactDOM.createRoot(document.getElementById("root")).render(
         <ToastProvider>
           <WalletProvider>
             <MarketProvider>
-              <App />
+              <ModeProvider>
+                <App />
+              </ModeProvider>
             </MarketProvider>
           </WalletProvider>
         </ToastProvider>

@@ -31,7 +31,7 @@ const STATUS_MESSAGES = {
 };
 
 /**
- * "Get TOKEN" button state. A claim mints the market token to the connected
+ * "Get LUCL" button state. A claim mints the market token to the connected
  * address; the new tokens show at once and are confirmed like our own txs.
  */
 export function useFaucet() {

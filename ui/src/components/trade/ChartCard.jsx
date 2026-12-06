@@ -18,7 +18,7 @@ export default function ChartCard() {
   const [range, setRange] = useState("1D");
   const { status, token, stats } = useMarket();
   const { candles, start, bucket, count } = useCandles(range);
-  const symbol = token?.symbol ?? "xUDT";
+  const symbol = token?.symbol ?? "LUCL";
 
   const first = candles[0];
   const last = candles[candles.length - 1];

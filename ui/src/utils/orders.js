@@ -175,7 +175,8 @@ const toPriceInput = (n) => n.toFixed(CKB_DECIMALS).replace(/\.?0+$/, "");
  * so a market order is a limit order priced to cross the book: it walks the
  * opposite side (best price first) until `amount` is covered, then pads the
  * worst price crossed by `slippage` so it stays marketable if the book moves.
- * Returns { avgPrice, worstPrice, limitPrice (string, CKB per token) } or { field, error }.
+ * Returns { avgPrice, total (CKB for the whole amount), worstPrice, limitPrice (string, CKB per token) }
+ * or { field, error }.
  */
 export function quoteMarketOrder({ side, amount, asks, bids, token, slippage = MARKET_SLIPPAGE }) {
   const fail = (error) => ({ field: "amount", error });
@@ -205,5 +206,23 @@ export function quoteMarketOrder({ side, amount, asks, bids, token, slippage = M
   }
 
   const padded = side === "buy" ? worstPrice * (1 + slippage) : worstPrice * (1 - slippage);
-  return { avgPrice: cost / filled, worstPrice, limitPrice: toPriceInput(padded), slippage };
+  return { avgPrice: cost / filled, total: cost, worstPrice, limitPrice: toPriceInput(padded), slippage };
+}
+
+/**
+ * Inverse of the market quote: how many tokens `ckb` buys (side "buy", walking
+ * asks) or how many must be sold to receive `ckb` (side "sell", walking bids).
+ * Returns { base, short } where `short` means the book can't cover all of `ckb`.
+ */
+export function baseForQuote({ side, ckb, asks, bids }) {
+  const levels = (side === "buy" ? asks : bids).filter((r) => !r.pending && !r.settling && r.amount > 0);
+  let left = ckb;
+  let base = 0;
+  for (const level of levels) {
+    if (left <= 0) break;
+    const take = Math.min(level.amount, left / level.price);
+    base += take;
+    left -= take * level.price;
+  }
+  return { base, short: left > 1e-9 };
 }

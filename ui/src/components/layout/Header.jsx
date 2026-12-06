@@ -2,6 +2,7 @@ import { NavLink } from "react-router-dom";
 import Logo from "./Logo.jsx";
 import { useWallet } from "../../context/WalletContext.jsx";
 import { useFaucet } from "../../hooks/useFaucet.js";
+import { useTradeMode } from "../../context/ModeContext.jsx";
 import { fmtCkb, fmtUnits, shortAddr } from "../../utils/format.js";
 
 /** Token + CKB balances; shown inside the wallet pill on wide screens and in the header strip on phones. */
@@ -23,6 +24,7 @@ function Balances({ className }) {
 export default function Header() {
   const { connected, address, walletName, walletIcon, token, balancePending, network, connect } = useWallet();
   const faucet = useFaucet();
+  const { isPro, toggle } = useTradeMode();
   return (
     <header className="hdr">
       <Logo />
@@ -35,6 +37,16 @@ export default function Header() {
         </NavLink>
       </nav>
       <div className="hdr-right">
+        <button
+          type="button"
+          className={`pill mode-toggle ${isPro ? "on" : ""}`}
+          onClick={toggle}
+          aria-pressed={isPro}
+          title={isPro ? "Switch to the simple swap view" : "Switch to the pro view: order book, chart and limit orders"}
+        >
+          <span className="mode-knob" aria-hidden="true" />
+          Pro
+        </button>
         {connected && (
           <div className="hdr-strip">
             <div className="hdr-bals" title={balancePending ? "Includes a transaction waiting for confirmation" : undefined}>
