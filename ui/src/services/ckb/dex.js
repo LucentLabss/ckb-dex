@@ -285,6 +285,14 @@ export async function readOwnOrderCell({ client, makerLock, txHash, index = 0 })
  */
 export async function buildCancelOrderTx({ signer, client, order }) {
   await verifyChain();
+  const liveCell = await client.getCellLive(order.outPoint, true);
+  if (!liveCell) {
+    throw new UserError(
+      "Already settled or cancelled",
+      "This order cell has already been spent on-chain. Refresh the page to update your orders.",
+      "warning"
+    );
+  }
   const { script: makerLock } = await signer.getRecommendedAddressObj();
   const isSell = order.direction === "ASK";
 
@@ -306,14 +314,9 @@ export async function buildCancelOrderTx({ signer, client, order }) {
   // Check if order is V2 (args length 243)
   let isV2 = order.orderVersion === 2;
   if (!isV2) {
-    const rawArgs = order.lockScript?.args ?? order.dexLockArgs;
+    const rawArgs = order.lockScript?.args ?? order.dexLockArgs ?? liveCell.cellOutput.lock.args;
     if (rawArgs && ccc.bytesFrom(rawArgs).length === ORDER_ARGS_LEN_V2) {
       isV2 = true;
-    } else {
-      const liveCell = await client.getCell(order.outPoint);
-      if (liveCell && ccc.bytesFrom(liveCell.cellOutput.lock.args).length === ORDER_ARGS_LEN_V2) {
-        isV2 = true;
-      }
     }
   }
 

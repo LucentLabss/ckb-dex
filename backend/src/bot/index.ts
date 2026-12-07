@@ -7,6 +7,7 @@ import { Config, Hex, Script, HashType } from "../types/index.js";
 import type { BotEvent } from "../schemas/bot-events.js";
 import AppError from "../services/error.js";
 import { EventIngestionService } from "../services/event-ingestion.js";
+import { RealtimeBroadcaster } from "../services/realtime.js";
 import { executionPrice } from "../services/event-verification.js";
 import { toBuffer, toHex } from "../utils/index.js";
 import { getDeployment, getAssetType, createDeploymentClient, verifyDeployment, assertDexConfiguration } from "../../../shared/deployment.mjs";
@@ -1012,18 +1013,24 @@ export default class DexOrderBot implements DexOrderBotTrait {
       (input) => `${input.previousOutput.txHash}:${input.previousOutput.index}`,
     );
     const found = new Map((await Order.find({ _id: { $in: spentIds } })).map((order) => [order._id!, order]));
+    // Splitting the amounts correctly needs every order spent. An order created and filled within
+    // `confirmationDepth` blocks was already spent before `findCells` scanned its block, so index
+    // it from its historical cell now; non-DEX inputs (e.g. external fee inputs) are ignored.
+    for (const [i, input] of settlement.transaction.inputs.entries()) {
+      if (found.has(spentIds[i])) continue;
+      const cell = await this.client.getCell(input.previousOutput);
+      if (!cell) return false;
+      if (this.isDexOrderLock(cell.cellOutput.lock)) {
+        const indexed = await this.indexOrderCell(cell);
+        if (!indexed) return false;
+        found.set(spentIds[i], indexed);
+      }
+    }
     const orders = spentIds.flatMap((id) => found.get(id) ?? []);
     const buys = orders.filter((order) => order.direction === "BID");
     const sells = orders.filter((order) => order.direction === "ASK");
     // One side must be a single order (the taker) matched against every order on the other.
     if (Math.min(buys.length, sells.length) !== 1) return false;
-    // Splitting the amounts correctly needs every order spent. Other inputs (e.g. a matcher paying
-    // the fee itself) are irrelevant, but an order we don't know about is not.
-    for (const [i, input] of settlement.transaction.inputs.entries()) {
-      if (found.has(spentIds[i])) continue;
-      const cell = await this.client.getCell(input.previousOutput);
-      if (!cell || this.isDexOrderLock(cell.cellOutput.lock)) return false;
-    }
 
     const single = buys.length === 1 ? buys[0] : sells[0];
     const others = buys.length === 1 ? sells : buys;
@@ -1373,7 +1380,22 @@ export default class DexOrderBot implements DexOrderBotTrait {
       if (!isTimedRefund) {
         // Settled by another matcher (or a replaced transaction of ours): record it as a trade
         // through ingestion so it is chain-verified and buried before the orders turn FILLED.
-        await this.recordSettlement(spendingTx.transaction.hash() as Hex, spendingTx);
+        const recorded = await this.recordSettlement(spendingTx.transaction.hash() as Hex, spendingTx);
+        if (!recorded && spendingTx.blockNumber !== undefined) {
+          const tip = await this.client.getTip();
+          const confirmations = tip >= spendingTx.blockNumber ? tip - spendingTx.blockNumber + 1n : 0n;
+          if (confirmations >= BigInt(this.config.confirmationDepth)) {
+            console.warn(
+              `Order ${order._id} spent in confirmed tx ${spendingTxHash} could not reconstruct all legs; resolving FILLED`,
+            );
+            await this.markAsResolved(order._id!, "FILLED", spendingTxHash);
+            const realtime = RealtimeBroadcaster.getInstance();
+            await Promise.allSettled([
+              order.xudtTypeHash ? realtime.emitOrderbook(order.xudtTypeHash) : Promise.resolve(),
+              order.ownerLockHash ? realtime.emitMakerOrders(order.ownerLockHash) : Promise.resolve(),
+            ]);
+          }
+        }
         return;
       }
     }
