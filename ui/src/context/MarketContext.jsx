@@ -193,7 +193,7 @@ export function MarketProvider({ children }) {
       .catch((err) => {
         if (err.name === "AbortError") return;
         setStatus("offline");
-        notifyError("Loading market data", err, { key: "market-offline", context: { xudtTypeHash } });
+        notifyError("Loading market data", err, { key: "market-offline", background: true, context: { xudtTypeHash } });
       });
 
     const onBook = (items) => {

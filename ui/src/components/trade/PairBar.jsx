@@ -53,7 +53,7 @@ export default function PairBar() {
         <b>{fmtPriceAuto(stats?.low)}</b>
       </div>
       <div className="stat">
-        <small>24h Volume</small>
+        <small>24h Vol</small>
         <b title={stats ? `${fmtNum(stats.volumeCkb, 2)} CKB across ${stats.tradeCount} trades` : undefined}>
           {stats ? `${fmtNum(stats.volume, 2)} ${symbol}` : "—"}
         </b>

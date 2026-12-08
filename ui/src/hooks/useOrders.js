@@ -62,7 +62,7 @@ export function useOrders() {
       } catch (err) {
         if (err.name === "AbortError") return;
         setLoadError("Couldn't load your orders — the server is unreachable.");
-        notifyError("Loading your orders", err, { key: "orders-load", context: { lockHash } });
+        notifyError("Loading your orders", err, { key: "orders-load", background: true, context: { lockHash } });
       }
     },
     [lockHash, token, notifyError]

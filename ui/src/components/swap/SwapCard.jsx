@@ -11,7 +11,9 @@ const DECIMAL_INPUT = /^\d*\.?\d*$/;
 function toBaseInput(base, decimals, roundUp) {
   const f = 10 ** decimals;
   const scaled = roundUp ? Math.ceil(base * f - 1e-9) : Math.floor(base * f + 1e-9);
-  return (scaled / f).toFixed(decimals).replace(/\.?0+$/, "");
+  const s = (scaled / f).toFixed(decimals);
+  // Trim trailing zeros of the fraction only: "10" stays "10", "5.50" becomes "5.5".
+  return decimals > 0 ? s.replace(/\.?0+$/, "") : s;
 }
 
 /**
@@ -35,7 +37,7 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
     [onReview]
   );
   const form = useOrderForm({ onReview: review, onDraftReady });
-  const { side, setSide, quote, values, setField, invalid, submit } = form;
+  const { side, setSide, quote, shortfall, values, setField, invalid, submit } = form;
   // Which box the user typed into; the other one is derived.
   const [edited, setEdited] = useState("pay");
 
@@ -47,18 +49,34 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
   // The typed value is a token amount when it sits in the token's box.
   const typedIsToken = (edited === "pay") !== isBuy;
 
+  const unavailable = status !== "live" || !token;
+
   // Token amount for the order, from whichever box was typed into.
   let baseText = "";
   let short = false;
   const typed = Number(text);
-  if (text.trim() && Number.isFinite(typed) && typed > 0) {
+  const typedValid = text.trim() !== "" && Number.isFinite(typed) && typed > 0;
+  if (typedValid) {
     if (typedIsToken) {
-      baseText = text.trim();
+      // "5." and "5.0" mean 5; the order form rejects decimals the token doesn't have.
+      baseText = text.trim().replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
     } else {
       const inv = baseForQuote({ side, ckb: typed, asks, bids });
       short = inv.short;
       baseText = inv.base > 0 ? toBaseInput(inv.base, decimals, !isBuy) : "";
     }
+  }
+
+  /**
+   * Why a valid amount can't be quoted: "liquidity" (the book can't cover it),
+   * "tooSmall" (rounds to zero tokens) or "tooPrecise" (more decimals than the
+   * token has). Nothing while the market itself is unavailable; the button says so.
+   */
+  let problem = null;
+  if (typedValid && !unavailable) {
+    if (typedIsToken && (baseText.split(".")[1] ?? "").length > decimals) problem = "tooPrecise";
+    else if (short || (baseText && quote?.error)) problem = "liquidity";
+    else if (!baseText) problem = "tooSmall";
   }
 
   useEffect(() => {
@@ -67,14 +85,13 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [baseText, values.amount]);
 
-  const quoted = Boolean(baseText) && quote && !quote.error && !short;
-  const noLiquidity = Boolean(text.trim()) && !quoted;
+  const quoted = Boolean(baseText) && !problem && quote && !quote.error && !short;
   const derived = !quoted ? "" : typedIsToken ? fmtNum(quote.total, 4) : fmtNum(Number(baseText), decimals);
   const payValue = edited === "pay" ? text : derived;
   const receiveValue = edited === "receive" ? text : derived;
 
   const best = isBuy ? bestAsk : bestBid;
-  const impact = quoted && best ? Math.abs(quote.avgPrice - best) / best : null;
+  const insufficient = quoted && Boolean(shortfall);
 
   const onType = (box) => (e) => {
     // A derived box shows "≈ 1,234.5"; editing it starts from the plain number.
@@ -104,16 +121,50 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
         ? balance !== null && fmtCkb(balance)
         : tokenBalance !== null && `${fmtUnits(tokenBalance, decimals)} ${symbol}`;
 
-  const unavailable = status !== "live" || !token;
+  /**
+   * Most the book can fill right now, as a token input string ("" if none):
+   * all tradable sell orders when buying; all tradable buy orders when selling,
+   * capped at the wallet's balance so the suggestion is one the user can afford.
+   */
+  const maxFillable = (() => {
+    if (problem !== "liquidity") return "";
+    const levels = (isBuy ? asks : bids).filter((r) => !r.pending && !r.settling && r.amount > 0);
+    let base = levels.reduce((sum, r) => sum + r.amount, 0);
+    if (!isBuy && tokenBalance !== null) base = Math.min(base, Number(fmtUnits(tokenBalance, decimals, decimals).replace(/,/g, "")));
+    const str = base > 0 ? toBaseInput(base, decimals, false) : "";
+    return Number(str) > 0 ? str : "";
+  })();
+
+  /** Puts the fillable amount in the token box so the quote, price and balance checks all rerun. */
+  const fillMaxAvailable = () => {
+    setEdited(isBuy ? "receive" : "pay");
+    setText(maxFillable);
+  };
+
+  // CKB that buys (or sells for) the smallest unit of the token.
+  const minCkb = best !== null ? best / 10 ** decimals : null;
+  const problemText = {
+    liquidity: `There isn't enough ${isBuy ? `${symbol} for sale` : `demand for ${symbol}`} right now to fill this amount. Try a smaller amount.`,
+    tooSmall:
+      minCkb !== null
+        ? `Amount too small. Enter at least ${fmtPriceAuto(minCkb)} CKB.`
+        : "Amount too small. Enter a larger amount.",
+    tooPrecise: decimals
+      ? `${symbol} allows at most ${decimals} decimal places.`
+      : `${symbol} can't be split. Enter a whole number.`,
+  }[problem];
+
   const cta = !connected
     ? null
     : unavailable
       ? "Market unavailable"
-      : !text.trim()
+      : !typedValid
         ? "Enter an amount"
-        : noLiquidity
+        : problem === "liquidity"
           ? `Not enough ${isBuy ? symbol : "CKB"} available`
-          : `Swap ${payAsset} for ${receiveAsset}`;
+          : problem
+            ? "Enter a valid amount"
+            : `Swap ${payAsset} for ${receiveAsset}`;
 
   return (
     <section className="card swap" aria-labelledby="swap-title">
@@ -132,7 +183,7 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
           onChange={onType("pay")}
           balance={balanceOf(payAsset)}
           onMax={!isBuy && connected ? maxToken : null}
-          invalid={invalid === "amount" && edited === "pay"}
+          invalid={insufficient || (invalid === "amount" && edited === "pay")}
           derived={edited !== "pay"}
         />
 
@@ -164,25 +215,27 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
           {quoted && (
             <>
               <div>
-                <dt>Price impact</dt>
-                <dd className={impact > 0.05 ? "down" : ""}>{impact !== null ? `${fmtNum(impact * 100, 2)}%` : "—"}</dd>
-              </div>
-              <div>
                 <dt>Max slippage</dt>
                 <dd>{fmtNum(quote.slippage * 100, 2)}%</dd>
               </div>
             </>
           )}
-          {noLiquidity && (
+          {problemText && (
             <p className="swap-warn" role="alert">
-              There isn't enough {isBuy ? `${symbol} for sale` : `demand for ${symbol}`} right now to fill this amount. Try a
-              smaller amount.
+              {problemText}
+              {maxFillable && (
+                <button type="button" className="swap-fill-max" onClick={fillMaxAvailable}>
+                  {isBuy
+                    ? `Buy the ${fmtNum(Number(maxFillable), decimals)} ${symbol} available`
+                    : `Sell ${fmtNum(Number(maxFillable), decimals)} ${symbol}, the most buyers want`}
+                </button>
+              )}
             </p>
           )}
         </dl>
 
         {connected ? (
-          <button type="submit" className="cta go swap-cta" disabled={unavailable || !quoted}>
+          <button type="submit" className="cta go swap-cta" disabled={unavailable || !quoted || insufficient}>
             {cta}
           </button>
         ) : (
@@ -190,7 +243,15 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
             Connect Wallet
           </button>
         )}
-        {connected && isBuy && quoted && (
+        {insufficient && (
+          <p className="swap-insufficient" role="alert">
+            Insufficient {payAsset} balance
+            {isBuy && shortfall.requiredCkb !== null && (
+              <> · needs {fmtCkb(shortfall.requiredCkb)} incl. refundable deposits</>
+            )}
+          </p>
+        )}
+        {connected && isBuy && quoted && !insufficient && (
           <p className="swap-note">
             ⓘ Buying also holds a refundable CKB deposit for the order. You'll see the exact amount before you confirm.
           </p>

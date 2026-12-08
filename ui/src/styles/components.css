@@ -1014,3 +1014,68 @@ body.modal-open {
   color: var(--green);
   font-size: 14px;
 }
+
+/* quiet "reconnecting" hint for background connection failures */
+.conn-hint {
+  position: fixed;
+  left: 16px;
+  bottom: 16px;
+  z-index: 1050;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(7, 18, 43, 0.85);
+  border: 1px solid var(--line);
+  color: var(--mut);
+  font: 500 12px/1.2 var(--font);
+  backdrop-filter: blur(6px);
+  animation: conn-in 0.3s ease both;
+}
+.conn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f5a524;
+  animation: conn-pulse 1.4s ease-in-out infinite;
+}
+@keyframes conn-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@keyframes conn-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .conn-hint,
+  .conn-dot {
+    animation: none;
+  }
+}
+.swap-box.invalid input {
+  color: var(--red);
+}
+.swap-insufficient {
+  margin: 8px 2px 0;
+  color: var(--red);
+  font-size: 13px;
+  text-align: center;
+}
+.swap-fill-max {
+  display: block;
+  margin-top: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: #12504b;
+  color: var(--green);
+  font-size: 13px;
+  font-weight: 700;
+}
+.swap-fill-max:hover {
+  background: #146b5f;
+}

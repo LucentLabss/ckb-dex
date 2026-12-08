@@ -65,7 +65,7 @@ function WalletState({ children }) {
   const [pendingTxs, setPendingTxs] = useState(() => new Map()); // txHash -> { ckb, token }
 
   useEffect(() => {
-    getMarketToken().then(setToken, (err) => notifyError("Loading the market token", err, { key: "token" }));
+    getMarketToken().then(setToken, (err) => notifyError("Loading the market token", err, { key: "token", background: true }));
   }, [notifyError]);
 
   useEffect(() => {
@@ -81,7 +81,7 @@ function WalletState({ children }) {
         setAccount({ address: addr.toString(), lock: addr.script });
         logAction("Wallet connected", { wallet: wallet?.name, address: addr.toString() });
       })
-      .catch((err) => notifyError("Reading your wallet address", err, { key: "wallet-address" }));
+      .catch((err) => notifyError("Reading your wallet address", err, { key: "wallet-address", background: true }));
     return () => {
       cancelled = true;
     };
@@ -92,12 +92,12 @@ function WalletState({ children }) {
   const fetchBalances = useCallback(async () => {
     if (!signer) return [null, null];
     const ckb = signer.getBalance().catch((err) => {
-      notifyError("Loading your CKB balance", err, { key: "balance" });
+      notifyError("Loading your CKB balance", err, { key: "balance", background: true });
       return null;
     });
     const tokens = token
       ? getTokenBalance(signer, token).catch((err) => {
-          notifyError(`Loading your ${token.symbol} balance`, err, { key: "balance" });
+          notifyError(`Loading your ${token.symbol} balance`, err, { key: "balance", background: true });
           return null;
         })
       : Promise.resolve(null);
