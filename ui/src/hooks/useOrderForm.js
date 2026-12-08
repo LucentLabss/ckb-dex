@@ -75,6 +75,17 @@ export function useOrderForm({ onReview, onDraftReady }) {
     return { ...draft, lockedCkb };
   };
 
+  /** Balance problem for the order as entered ({ title, message, requiredCkb }), or null. */
+  const shortfall = (() => {
+    if (!token || !lock) return null;
+    const draft = draftFromInputs();
+    if (draft.error) return null;
+    const requiredCkb =
+      side === "buy" ? buyOrderCapacity(lock, token, draft.tokenAmount, draft.totalPrice) : null;
+    const problem = checkFunds(draft, { balance, tokenBalance, token, requiredCkb });
+    return problem && { ...problem, requiredCkb };
+  })();
+
   useEffect(() => {
     if (!onDraftReady) return;
     const id = setTimeout(() => {
@@ -117,5 +128,5 @@ export function useOrderForm({ onReview, onDraftReady }) {
     setInvalid(null);
   };
 
-  return { side, setSide, type, setType: changeType, quote, values, setField, setPrice, invalid, submit, reset };
+  return { side, setSide, type, setType: changeType, quote, shortfall, values, setField, setPrice, invalid, submit, reset };
 }

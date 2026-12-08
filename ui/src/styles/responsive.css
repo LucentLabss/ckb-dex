@@ -53,7 +53,7 @@ html, body { overflow-x: hidden; }
   }
   .logo { flex-shrink: 0; font-size: 15px; gap: 5px; }
   .logo img { width: 20px; height: 20px; }
-  .net-badge { flex-shrink: 0; margin-left: -2px; padding: 1px 5px; border-radius: 5px; font-size: 9px; letter-spacing: 0.04em; }
+  .net-badge { display: none; } /* frees room so the header stays on one row */
   .hdr nav { display: none; } /* one destination, and you're on it */
   .hdr-right { display: contents; }
   .pill { font-size: 12px; }
@@ -122,6 +122,7 @@ html, body { overflow-x: hidden; }
   .thead { padding: 10px 12px; }
   .empty-ico { font-size: 22px; }
 
+  .conn-hint { left: var(--gutter); bottom: max(12px, env(safe-area-inset-bottom)); }
   .toasts { top: 8px; right: var(--gutter); width: calc(100vw - 2 * var(--gutter)); }
   .toast { padding: 10px 10px 12px; gap: 10px; }
   .toast-body b { font-size: 14px; }

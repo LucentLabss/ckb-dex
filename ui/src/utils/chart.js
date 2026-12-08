@@ -5,7 +5,7 @@ const DAY = 24 * HOUR;
 export const RANGES = {
   "1D": { span: DAY, bucket: HOUR },
   "7D": { span: 7 * DAY, bucket: 6 * HOUR },
-  "1M": { span: 30 * DAY, bucket: DAY },
+  "30D": { span: 30 * DAY, bucket: DAY },
   ALL: null,
 };
 

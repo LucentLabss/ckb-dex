@@ -79,7 +79,7 @@ export default function OrderPanel({ onReview, onDraftReady, priceRequest }) {
                 {amountField}
                 {/* Re-quoted from the live book on every keystroke and book update. */}
                 <Field
-                  label="Price"
+                  label={side === "sell" ? "Receive" : "Price"}
                   hint={
                     quoted &&
                     `≈ ${fmtPriceAuto(quote.avgPrice)} CKB / ${symbol} · ${quote.slippage * 100}% slippage`

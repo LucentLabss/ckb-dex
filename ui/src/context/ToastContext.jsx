@@ -1,12 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { describeError, logError } from "../utils/errors.js";
+import { describeError, isConnectionError, logError } from "../utils/errors.js";
 
 const ToastContext = createContext(null);
 
 const DURATION = { error: 8000, warning: 7000, success: 5000, info: 5000 };
 const MAX_TOASTS = 4;
 const ICONS = { error: "⛔", warning: "⚠", success: "✓", info: "ⓘ" };
+/** The reconnecting hint hides this long after the last background connection failure. */
+const CONNECTION_HINT_MS = 20_000;
 
 /**
  * Top-right notifications. Each toast closes itself after a few seconds
@@ -16,6 +18,17 @@ const ICONS = { error: "⛔", warning: "⚠", success: "✓", info: "ⓘ" };
 export function ToastProvider({ children }) {
   const [toasts, setToasts] = useState([]);
   const nextId = useRef(1);
+  // Quiet hint for background loads that can't reach the server: { action } or null.
+  const [connection, setConnection] = useState(null);
+  const connectionTimer = useRef(null);
+
+  const flagConnection = useCallback((action) => {
+    setConnection({ action });
+    clearTimeout(connectionTimer.current);
+    connectionTimer.current = setTimeout(() => setConnection(null), CONNECTION_HINT_MS);
+  }, []);
+
+  useEffect(() => () => clearTimeout(connectionTimer.current), []);
 
   const dismiss = useCallback((id) => setToasts((t) => t.filter((x) => x.id !== id)), []);
 
@@ -28,15 +41,21 @@ export function ToastProvider({ children }) {
 
   /**
    * Logs the technical error to the console and shows the user a plain
-   * explanation of what went wrong with `action`.
+   * explanation of what went wrong with `action`. With `background` (loads
+   * that retry by themselves), connection failures only show the small
+   * "Reconnecting" hint instead of a toast.
    */
   const notifyError = useCallback(
-    (action, error, { key, context } = {}) => {
+    (action, error, { key, context, background } = {}) => {
       logError(action, error, context);
+      if (background && isConnectionError(error)) {
+        flagConnection(action);
+        return null;
+      }
       const { title, message, type } = describeError(action, error);
       return notify({ type, title, message, key });
     },
-    [notify]
+    [notify, flagConnection]
   );
 
   const value = useMemo(() => ({ notify, notifyError, dismiss }), [notify, notifyError, dismiss]);
@@ -52,6 +71,18 @@ export function ToastProvider({ children }) {
         </div>,
         document.body
       )}
+      {connection &&
+        createPortal(
+          <div
+            className="conn-hint"
+            role="status"
+            title={`${connection.action} couldn't reach the network. Retrying automatically.`}
+          >
+            <span className="conn-dot" aria-hidden="true" />
+            Reconnecting…
+          </div>,
+          document.body
+        )}
     </ToastContext.Provider>
   );
 }

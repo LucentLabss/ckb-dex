@@ -4,7 +4,7 @@ import SegmentedControl from "../common/SegmentedControl.jsx";
 import { useMarket } from "../../context/MarketContext.jsx";
 import { useCandles } from "../../hooks/useCandles.js";
 import { RANGES } from "../../utils/chart.js";
-import { fmtPriceAuto, signed } from "../../utils/format.js";
+import { signed } from "../../utils/format.js";
 
 const EMPTY_TEXT = {
   loading: "Loading price history…",
@@ -37,11 +37,7 @@ export default function ChartCard() {
         </b>{" "}
         {first && last ? (
           <span>
-            O<em>{fmtPriceAuto(first.o)}</em> H<em>{fmtPriceAuto(Math.max(...candles.map((c) => c.h)))}</em> L
-            <em>{fmtPriceAuto(Math.min(...candles.map((c) => c.l)))}</em> C<em>{fmtPriceAuto(last.c)}</em>
-            <em className={tone}>
-              {signed(change)} ({signed(first.o ? (change / first.o) * 100 : 0)}%)
-            </em>
+            <em className={tone}>{signed(first.o ? (change / first.o) * 100 : 0)}%</em>
           </span>
         ) : (
           <span className="mut">—</span>

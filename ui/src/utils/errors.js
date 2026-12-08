@@ -36,6 +36,18 @@ const TIMEOUT_RE = /\baborted\b|timed? ?out|timeout/i;
 
 const shannonsToCkb = (n) => ccc.fixedPointToString(n);
 
+/**
+ * True when the request never got a proper answer: offline, refused, timed
+ * out, or a 5xx from our server. Background loaders retry these on their own,
+ * so they're shown as a quiet "reconnecting" hint rather than a toast.
+ */
+export function isConnectionError(error) {
+  const raw = error?.message ?? String(error ?? "");
+  if (error?.name === "AbortError" || error?.name === "TimeoutError") return true;
+  if (error instanceof ApiError) return error.status >= 500;
+  return NETWORK_RE.test(raw) || TIMEOUT_RE.test(raw);
+}
+
 /** Maps any thrown value to a short, non-technical { title, message, type }. */
 export function describeError(action, error) {
   const failed = `${action} failed`;
