@@ -1,4 +1,20 @@
 // Broadcasts projection snapshots and updates to WebSocket subscribers by market or maker channel.
+const MIN_V2_SETTLEMENT_COST_BUDGET_NUM = 3_100_000_000;
+
+const matchableV2Filter = {
+  $or: [
+    { orderVersion: { $ne: 2 } },
+    { costBudget: { $exists: false } },
+    {
+      $expr: {
+        $gte: [
+          { $convert: { input: "$costBudget", to: "long", onError: 0, onNull: 0 } },
+          MIN_V2_SETTLEMENT_COST_BUDGET_NUM,
+        ],
+      },
+    },
+  ],
+};
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 
@@ -244,7 +260,7 @@ export class RealtimeBroadcaster {
       const xudtTypeHash = channel.slice("market:".length, -":orderbook".length);
       // Best prices on each side: asks ascending, bids descending (price-time priority).
       const side = (direction: "ASK" | "BID", price: 1 | -1) =>
-        OrderModel.find({ xudtTypeHash, status: "LIVE", direction })
+        OrderModel.find({ xudtTypeHash, status: "LIVE", direction, $and: [matchableV2Filter] })
           .sort({ priceValue: price, blockNum: 1, txIdx: 1, _id: 1 })
           .limit(limit)
           .select({ priceValue: 0, blockNum: 0, txIdx: 0 })

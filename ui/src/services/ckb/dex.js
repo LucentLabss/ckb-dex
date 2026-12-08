@@ -37,6 +37,7 @@ const FEE_RATE = 1_000;
 export const DEFAULT_COST_BUDGET = 100n * 100_000_000n; // 100 CKB (funds treasury storage share ~30.5 CKB per match; unspent budget is refunded on fill or cancel)
 export const DEFAULT_MAX_NETWORK_FEE = 10_000n;
 export const DEFAULT_MAX_REFUND_FEE = 10_000n;
+export const DEFAULT_ORDER_TTL_SECONDS = 7n * 24n * 60n * 60n; // 7 days before permissionless timed refund is eligible
 
 /**
  * Extra CKB on a buy order for the settlement fee reserve.
@@ -62,14 +63,29 @@ export function buildDexLock({
   price,
   pricePerToken,
   nonce = randomNonce(),
+  refundAfter,
+  minFill,
 }) {
   const isBuy = side === SIDE_BUY || side === "BUY" || side === 0;
+  const baseAmount = BigInt(tokenAmount);
   const unitPrice =
-    pricePerToken ?? (tokenAmount > 0n ? BigInt(price) / BigInt(tokenAmount) : BigInt(price));
-  const remainingOffer = isBuy ? BigInt(price) : BigInt(tokenAmount);
+    pricePerToken ?? (baseAmount > 0n ? BigInt(price) / baseAmount : BigInt(price));
+  const remainingOffer = isBuy ? BigInt(price) : baseAmount;
   const worstRate = BigInt(Math.max(marketInfo?.config?.makerBps ?? 10, marketInfo?.config?.takerBps ?? 20));
   const feeReserve = isBuy ? ceilDiv(remainingOffer * worstRate, BPS) : 0n;
   const lotSize = BigInt(marketInfo?.config?.lotSize ?? 1);
+
+  const quarter = ceilDiv(baseAmount, 4n);
+  const alignedMinFill = ceilDiv(quarter, lotSize) * lotSize;
+  const defaultMinFill =
+    baseAmount < lotSize
+      ? 1n
+      : alignedMinFill > baseAmount
+        ? baseAmount
+        : alignedMinFill < lotSize
+          ? lotSize
+          : alignedMinFill;
+  const defaultRefundAfter = BigInt(Math.floor(Date.now() / 1000)) + DEFAULT_ORDER_TTL_SECONDS;
 
   const orderArgsHex = encodeDexV2Order({
     side: isBuy ? "BUY" : "SELL",
@@ -79,15 +95,15 @@ export function buildDexLock({
     nonce,
     priceNum: unitPrice,
     priceDen: BigInt(marketInfo?.config?.tickDen ?? 1),
-    initialBase: BigInt(tokenAmount),
-    remainingBase: BigInt(tokenAmount),
+    initialBase: baseAmount,
+    remainingBase: baseAmount,
     remainingOffer,
     feeReserve,
     costBudget: DEFAULT_COST_BUDGET,
     maxNetworkFee: DEFAULT_MAX_NETWORK_FEE,
     maxRefundFee: DEFAULT_MAX_REFUND_FEE,
-    refundAfter: 0n,
-    minFill: lotSize <= BigInt(tokenAmount) ? lotSize : 1n,
+    refundAfter: refundAfter ?? defaultRefundAfter,
+    minFill: minFill ?? defaultMinFill,
   });
 
   return ccc.Script.from({
@@ -142,9 +158,20 @@ export function buyOrderCapacity(makerLock, token, tokenAmount, totalPrice) {
  */
 export const ESTIMATED_ORDER_FEE = 1_000n;
 
+/** Capacity of the plain CKB payout cell a seller receives on partial settlement. */
+export function sellPayoutCellCapacity(makerLock) {
+  const dummyLock = makerLock ?? { codeHash: "0x" + "11".repeat(32), hashType: "type", args: "0x" + "00".repeat(20) };
+  const scratch = ccc.Transaction.from({
+    outputs: [{ lock: dummyLock }],
+    outputsData: ["0x"],
+  });
+  return scratch.outputs[0].capacity;
+}
+
 /**
  * CKB deposit a sell order's cell holds:
  * On-chain V2 escrow requires: cap >= occupied + cost_budget.
+ * Adding `sellPayoutCellCapacity` ensures partial fills can fund the seller's CKB payout cell.
  */
 export function sellOrderDeposit(makerLock, token, tokenAmount, totalPrice) {
   const dexLock = buildDexLock({
@@ -158,7 +185,7 @@ export function sellOrderDeposit(makerLock, token, tokenAmount, totalPrice) {
     outputs: [{ lock: dexLock, type: token.type }],
     outputsData: [ccc.numLeToBytes(tokenAmount, 16)],
   });
-  return scratch.outputs[0].capacity + DEFAULT_COST_BUDGET;
+  return scratch.outputs[0].capacity + sellPayoutCellCapacity(makerLock) + DEFAULT_COST_BUDGET;
 }
 
 /** A "plain" cell is what the wallet's CKB balance counts: no type script, no data. */

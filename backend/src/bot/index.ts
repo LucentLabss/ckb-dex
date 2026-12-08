@@ -22,6 +22,8 @@ export interface OrderMatch {
   sell: OrderDoc;
   /** V2 only: further sells filled by the same buy in the same transaction, best price first. */
   moreSells?: OrderDoc[];
+  /** V2 only: further buys filled by the same sell in the same transaction, best price first. */
+  moreBuys?: OrderDoc[];
 }
 
 export { decodeDexOrderArgs } from "../utils/dex-order-args.js";
@@ -35,8 +37,10 @@ import {
   type DexV2MarketConfig,
   NATIVE_ASSET_HASH,
   MAX_ORDERS,
+  BPS,
+  ceilDiv,
 } from "../utils/dex-v2-codec.js";
-import { buildV2Settlement, type SettlementInputOrder } from "../services/settlement-v2.js";
+import { buildV2Settlement, buildV2TimedRefund, type SettlementInputOrder } from "../services/settlement-v2.js";
 
 interface DexOrderBotTrait {
   readonly config: Config;
@@ -226,6 +230,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
         await this.init();
         await this.sweepTrackedOrders();
         await this.retryFailSwaps();
+        await this.refundExpiredOrders();
         await this.refreshPendingPairOrders();
         await this.matchPendingOrders();
       });
@@ -464,11 +469,11 @@ export default class DexOrderBot implements DexOrderBotTrait {
    * Builds and submits the settlement tx crossing one BUY against one matching SELL order.
    * No signer needed - the lock script has no signature check, only structural rules.
    */
-  async executeTrade(buyOrder: OrderDoc, sellOrder: OrderDoc, ...moreSells: OrderDoc[]): Promise<Hex> {
+  async executeTrade(buyOrder: OrderDoc, sellOrder: OrderDoc, ...moreOrders: OrderDoc[]): Promise<Hex> {
     if (buyOrder.orderVersion === 2 || sellOrder.orderVersion === 2) {
-      return this.executeV2Trade(buyOrder, sellOrder, ...moreSells);
+      return this.executeV2Trade(buyOrder, sellOrder, ...moreOrders);
     }
-    if (moreSells.length > 0) {
+    if (moreOrders.length > 0) {
       throw new AppError(400, "V1 orders can only be settled one buy against one sell");
     }
 
@@ -589,14 +594,16 @@ export default class DexOrderBot implements DexOrderBotTrait {
   /**
    * Builds and submits a Smart Contract V2 settlement transaction with witness and treasury accounting.
    */
-  async executeV2Trade(buyOrder: OrderDoc, sellOrder: OrderDoc, ...moreSells: OrderDoc[]): Promise<Hex> {
-    const sellOrders = [sellOrder, ...moreSells];
+  async executeV2Trade(buyOrder: OrderDoc, sellOrder: OrderDoc, ...moreOrders: OrderDoc[]): Promise<Hex> {
+    const allOrders = [buyOrder, sellOrder, ...moreOrders];
+    const buyOrders = allOrders.filter((order) => order.direction === "BID");
+    const sellOrders = allOrders.filter((order) => order.direction === "ASK");
     const marketHash = (buyOrder.marketConfigHash ?? sellOrder.marketConfigHash) as Hex;
     if (!marketHash) {
       throw new AppError(400, "V2 trade requires a market configuration hash");
     }
-    if (buyOrder.direction !== "BID" || sellOrders.some((sell) => sell.direction !== "ASK")) {
-      throw new AppError(400, "executeTrade requires a BID (buy) order and an ASK (sell) order");
+    if (buyOrders.length === 0 || sellOrders.length === 0 || (buyOrders.length > 1 && sellOrders.length > 1)) {
+      throw new AppError(400, "executeTrade requires one taker matched against opposite-side maker order(s)");
     }
 
     const marketInfo = await this.resolveMarketConfig(marketHash);
@@ -607,7 +614,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
     const deployment = getDeployment(this.config.ckbNetwork ?? "testnet");
     let baseType: ccc.Script | undefined;
     if (marketInfo.config.base !== NATIVE_ASSET_HASH) {
-      const typed = sellOrders.find((sell) => sell.typeScript) ?? (buyOrder.typeScript ? buyOrder : undefined);
+      const typed = sellOrders.find((sell) => sell.typeScript) ?? buyOrders.find((buy) => buy.typeScript);
       if (typed?.typeScript) {
         baseType = ccc.Script.from(typed.typeScript);
       } else if (deployment?.assets) {
@@ -634,12 +641,17 @@ export default class DexOrderBot implements DexOrderBotTrait {
       cellData: (order.cellData ?? "0x") as Hex,
     });
 
-    // With one sell, the newer order is the taker. A batch always has the buy as its taker,
-    // which findMatches guarantees by only batching sells that are no newer than the buy.
-    const takerIndex = sellOrders.length > 1 || this.isBuyTaker(buyOrder, sellOrder) ? 0 : 1;
+    const isSellTakerBatch = sellOrders.length === 1 && buyOrders.length > 1;
+    const taker = isSellTakerBatch ? sellOrders[0] : buyOrders[0];
+    const makers = isSellTakerBatch ? buyOrders : sellOrders;
+    const takerIndex = isSellTakerBatch
+      ? 0
+      : sellOrders.length > 1 || this.isBuyTaker(buyOrders[0], sellOrders[0]) || !this.canBuyOrderPartialFill(buyOrders[0])
+        ? 0
+        : 1;
 
-    const build = (sells: OrderDoc[]) => buildV2Settlement({
-      orders: [buyOrder, ...sells].map(toInput),
+    const build = (includedMakers: OrderDoc[]) => buildV2Settlement({
+      orders: [taker, ...includedMakers].map(toInput),
       takerIndex,
       market: marketInfo.config,
       treasuryLock: marketInfo.treasuryLock,
@@ -649,9 +661,9 @@ export default class DexOrderBot implements DexOrderBotTrait {
       xudtCellDeps: this.xudtCellDeps,
     });
 
-    // If one leg makes the batch unbuildable (capacity, budget), drop sells from the end until it
-    // builds. The error of the single-sell build is the one the caller's failure handling sees.
-    let included = sellOrders;
+    // If one leg makes the batch unbuildable (capacity, budget), drop makers from the end until it
+    // builds. The error of the single-maker build is the one the caller's failure handling sees.
+    let included = makers;
     let settlement: ReturnType<typeof buildV2Settlement> | undefined;
     while (!settlement) {
       try {
@@ -662,11 +674,15 @@ export default class DexOrderBot implements DexOrderBotTrait {
       }
     }
 
-    return this.submitSettlement([buyOrder, ...included], settlement.tx);
+    return this.submitSettlement([taker, ...included], settlement.tx);
   }
 
   private isBuyTaker(buy: OrderDoc, sell: OrderDoc): boolean {
     return BigInt(buy.blockNumber ?? 0) >= BigInt(sell.blockNumber ?? 0);
+  }
+
+  private isSellTaker(sell: OrderDoc, buy: OrderDoc): boolean {
+    return BigInt(sell.blockNumber ?? 0) > BigInt(buy.blockNumber ?? 0);
   }
 
   /** Reserves every order, submits the settlement and records it; releases them all if it never reaches the pool. */
@@ -829,22 +845,28 @@ export default class DexOrderBot implements DexOrderBotTrait {
     }
 
     for (const { buys, sells } of v2Markets.values()) {
-      const taken = new Set<string>();
+      const takenBuys = new Set<string>();
+      const takenSells = new Set<string>();
+
       for (const buy of buys) {
-        if (this.health.isBuyBackedOff(buy._id!, now)) continue;
+        if (takenBuys.has(buy._id!) || this.health.isOrderBackedOff(buy._id!, now)) continue;
         const buyPriceNum = BigInt(buy.priceNum ?? buy.pricePerToken.toString());
-        const buyPriceDen = BigInt(buy.priceDen ?? 1);
-        const buyRemaining = BigInt(buy.remainingBase ?? buy.remainingAmount);
+        const buyPriceDen = BigInt(buy.priceDen ?? 1) || 1n;
+        const buyRemaining = this.remainingBaseOf(buy);
         const buyMinFill = BigInt(buy.minFill ?? 1);
 
         for (const sell of sells) {
-          if (taken.has(sell._id!) || this.health.isPairBlocked(buy._id!, sell._id!, now)) {
+          if (
+            takenSells.has(sell._id!) ||
+            this.health.isOrderBackedOff(sell._id!, now) ||
+            this.health.isPairBlocked(buy._id!, sell._id!, now)
+          ) {
             continue;
           }
 
           const sellPriceNum = BigInt(sell.priceNum ?? sell.pricePerToken.toString());
-          const sellPriceDen = BigInt(sell.priceDen ?? 1);
-          const sellRemaining = BigInt(sell.remainingBase ?? sell.remainingAmount);
+          const sellPriceDen = BigInt(sell.priceDen ?? 1) || 1n;
+          const sellRemaining = this.remainingBaseOf(sell);
           const sellMinFill = BigInt(sell.minFill ?? 1);
 
           // Price crossing check: buy.price >= sell.price (or market order)
@@ -852,21 +874,98 @@ export default class DexOrderBot implements DexOrderBotTrait {
           const crossesPrice = isMarket || (buyPriceNum * sellPriceDen >= sellPriceNum * buyPriceDen);
           if (!crossesPrice) continue;
 
-          // Min fill check
-          const fillBase = buyRemaining < sellRemaining ? buyRemaining : sellRemaining;
-          if (fillBase < buyMinFill || fillBase < sellMinFill) continue;
+          const firstFill = buyRemaining < sellRemaining ? buyRemaining : sellRemaining;
 
-          const moreSells = this.collectMoreSells(buy, sell, sells, taken, now);
+          // Quote if first buy acts as maker (for SELL-taker path)
+          const firstBuyQuote = (firstFill * buyPriceNum) / buyPriceDen;
+          const firstBuyFee = (firstBuyQuote * 20n) / BPS;
+          const sellNeedsBatchOrIsTaker =
+            sellRemaining > buyRemaining &&
+            (this.isSellTaker(sell, buy) || !this.canSellOrderPartialFill(sell, firstBuyQuote, firstBuyFee));
 
-          // If the buy order would be left partially filled, verify that its cell has enough
-          // capacity to fund both its successor order cell and the token payout cell.
-          // If not, this buy order can only be matched as a full fill.
-          const batchBase = [sell, ...moreSells].reduce((sum, leg) => sum + this.remainingBaseOf(leg), 0n);
-          if (buyRemaining > batchBase && !this.canBuyOrderPartialFill(buy)) {
+          if (sellNeedsBatchOrIsTaker) {
+            if (buyRemaining > sellRemaining && buyRemaining > firstFill && !this.canBuyOrderPartialFill(buy)) {
+              continue;
+            }
+            const moreBuys = this.collectMoreBuys(sell, buy, buys, takenBuys, now);
+            const allBuys = [buy, ...moreBuys];
+            let left = sellRemaining;
+            let batchBase = 0n;
+            let totalQuote = 0n;
+            for (const leg of allBuys) {
+              const bRem = this.remainingBaseOf(leg);
+              const take = left < bRem ? left : bRem;
+              const bNum = BigInt(leg.priceNum ?? leg.pricePerToken.toString());
+              const bDen = BigInt(leg.priceDen ?? 1) || 1n;
+              totalQuote += (take * bNum) / bDen;
+              batchBase += take;
+              left -= take;
+            }
+
+            const takerFill = sellRemaining < batchBase ? sellRemaining : batchBase;
+            if (
+              takerFill < sellMinFill &&
+              (takerFill < sellRemaining || (sell.initialBase === undefined && sellMinFill > sellRemaining))
+            ) {
+              continue;
+            }
+            if (
+              sellRemaining > batchBase &&
+              !this.canSellOrderPartialFill(sell, totalQuote, (totalQuote * 20n) / BPS)
+            ) {
+              continue;
+            }
+
+            takenSells.add(sell._id!);
+            for (const leg of allBuys) takenBuys.add(leg._id!);
+            pairs.push(moreBuys.length > 0 ? { buy, sell, moreBuys } : { buy, sell });
+            break;
+          }
+
+          // BUY-taker batch or 1-on-1 match
+          if (
+            firstFill < sellMinFill &&
+            (firstFill < sellRemaining || (sell.initialBase === undefined && sellMinFill > sellRemaining))
+          ) {
             continue;
           }
 
-          for (const leg of [sell, ...moreSells]) taken.add(leg._id!);
+          const moreSells = this.collectMoreSells(buy, sell, sells, takenSells, now);
+          const allSells = [sell, ...moreSells];
+          let left = buyRemaining;
+          let batchBase = 0n;
+          let lastSellTake = 0n;
+          let lastSell: OrderDoc = sell;
+          for (const leg of allSells) {
+            const sRem = this.remainingBaseOf(leg);
+            const take = left < sRem ? left : sRem;
+            batchBase += take;
+            left -= take;
+            lastSell = leg;
+            lastSellTake = take;
+          }
+
+          const takerFill = buyRemaining < batchBase ? buyRemaining : batchBase;
+          if (
+            takerFill < buyMinFill &&
+            (takerFill < buyRemaining || (buy.initialBase === undefined && buyMinFill > buyRemaining))
+          ) {
+            continue;
+          }
+          if (buyRemaining > batchBase && !this.canBuyOrderPartialFill(buy)) continue;
+
+          const lastSellRem = this.remainingBaseOf(lastSell);
+          if (lastSellTake < lastSellRem) {
+            if (lastSellTake < BigInt(lastSell.minFill ?? 1)) continue;
+            const lNum = BigInt(lastSell.priceNum ?? lastSell.pricePerToken.toString());
+            const lDen = BigInt(lastSell.priceDen ?? 1) || 1n;
+            const lQuote = ceilDiv(lastSellTake * lNum, lDen);
+            const lFee = (lQuote * 20n) / BPS;
+            if (!this.canSellOrderPartialFill(lastSell, lQuote, lFee)) continue;
+          }
+
+          takenBuys.add(buy._id!);
+          for (const leg of allSells) takenSells.add(leg._id!);
           pairs.push(moreSells.length > 0 ? { buy, sell, moreSells } : { buy, sell });
           break; // proceed to next buy
         }
@@ -887,15 +986,17 @@ export default class DexOrderBot implements DexOrderBotTrait {
     taken: ReadonlySet<string>,
     now: number,
   ): OrderDoc[] {
-    // The contract only lets limit orders be makers, and a batch makes the buy the taker. If the
-    // first sell is newer than the buy it is the taker instead, so it settles on its own.
-    const canBeMaker = (sell: OrderDoc) => sell.kind !== "MARKET" && this.isBuyTaker(buy, sell);
+    const buyCanPartial = this.canBuyOrderPartialFill(buy);
+    // Normal path keeps price-time priority (only older/equal sells as makers).
+    // If `buy` cannot partial fill (exhausted cushion), allow batching newer sells to reach a full fill.
+    const canBeMaker = (sell: OrderDoc) =>
+      sell.kind !== "MARKET" && (!buyCanPartial || this.isBuyTaker(buy, sell));
     if (!canBeMaker(first)) return [];
     // Falling back to single sells only helps a buy that can be partially filled.
-    if (this.health.isBatchingDisabled(buy._id!, now) && this.canBuyOrderPartialFill(buy)) return [];
+    if (this.health.isBatchingDisabled(buy._id!, now) && buyCanPartial) return [];
 
     const buyPriceNum = BigInt(buy.priceNum ?? buy.pricePerToken.toString());
-    const buyPriceDen = BigInt(buy.priceDen ?? 1);
+    const buyPriceDen = BigInt(buy.priceDen ?? 1) || 1n;
     const nonceOf = (order: OrderDoc) =>
       order.lockScript?.args ? this.toDexV2Order(order).nonce : order.clientNonce ?? undefined;
     // The contract rejects a settlement containing the same nonce twice.
@@ -906,17 +1007,22 @@ export default class DexOrderBot implements DexOrderBotTrait {
 
     for (const sell of sells.slice(sells.indexOf(first) + 1)) {
       if (unfilled <= 0n || more.length + 1 >= MAX_SELLS_PER_SETTLEMENT) break;
-      if (taken.has(sell._id!) || this.health.isPairBlocked(buy._id!, sell._id!, now)) continue;
+      if (taken.has(sell._id!) || this.health.isOrderBackedOff(sell._id!, now) || this.health.isPairBlocked(buy._id!, sell._id!, now)) continue;
 
       const sellPriceNum = BigInt(sell.priceNum ?? sell.pricePerToken.toString());
-      const sellPriceDen = BigInt(sell.priceDen ?? 1);
-      if (buyPriceNum * sellPriceDen < sellPriceNum * buyPriceDen) break; // later sells cost even more
-      // Stop rather than skip, so a newer but better-priced sell keeps its priority.
+      const sellPriceDen = BigInt(sell.priceDen ?? 1) || 1n;
+      if (buy.kind !== "MARKET" && buyPriceNum * sellPriceDen < sellPriceNum * buyPriceDen) break; // later sells cost even more
+      // Stop rather than skip when preserving strict time-priority on partial-capable buys.
       if (!canBeMaker(sell)) break;
 
       const sellRemaining = this.remainingBaseOf(sell);
       const fillBase = unfilled < sellRemaining ? unfilled : sellRemaining;
-      if (fillBase < sellRemaining && fillBase < BigInt(sell.minFill ?? 1)) continue;
+      if (fillBase < sellRemaining) {
+        if (fillBase < BigInt(sell.minFill ?? 1)) continue;
+        const legQuote = ceilDiv(fillBase * sellPriceNum, sellPriceDen);
+        const legFee = (legQuote * 20n) / BPS;
+        if (!this.canSellOrderPartialFill(sell, legQuote, legFee)) continue;
+      }
 
       const nonce = nonceOf(sell);
       if (nonce) {
@@ -925,6 +1031,70 @@ export default class DexOrderBot implements DexOrderBotTrait {
       }
 
       more.push(sell);
+      unfilled -= fillBase;
+    }
+
+    return more;
+  }
+
+  /**
+   * Symmetric to `collectMoreSells`: gathers resting BUY makers (highest bid first) to fill
+   * a larger SELL order in one settlement, or to aggregate enough CKB proceeds for a SELL payout cell.
+   */
+  private collectMoreBuys(
+    sell: OrderDoc,
+    first: OrderDoc,
+    buys: OrderDoc[],
+    taken: ReadonlySet<string>,
+    now: number,
+  ): OrderDoc[] {
+    const sellRemaining = this.remainingBaseOf(sell);
+    const firstRemaining = this.remainingBaseOf(first);
+    const firstFill = sellRemaining < firstRemaining ? sellRemaining : firstRemaining;
+    const firstPriceNum = BigInt(first.priceNum ?? first.pricePerToken.toString());
+    const firstPriceDen = BigInt(first.priceDen ?? 1) || 1n;
+    const firstQuote = (firstFill * firstPriceNum) / firstPriceDen;
+    const firstFee = (firstQuote * 20n) / BPS;
+    const sellCanPartialOnFirst = this.canSellOrderPartialFill(sell, firstQuote, firstFee);
+
+    // If `sell` cannot partial fill on the first buy alone (or is newer), batch crossing buys
+    // so their combined proceeds reach payout capacity or a full fill.
+    const canBeMaker = (buy: OrderDoc) =>
+      buy.kind !== "MARKET" && (!sellCanPartialOnFirst || this.isSellTaker(sell, buy));
+    if (!canBeMaker(first)) return [];
+    if (this.health.isBatchingDisabled(sell._id!, now) && sellCanPartialOnFirst) return [];
+
+    const sellPriceNum = BigInt(sell.priceNum ?? sell.pricePerToken.toString());
+    const sellPriceDen = BigInt(sell.priceDen ?? 1) || 1n;
+    const nonceOf = (order: OrderDoc) =>
+      order.lockScript?.args ? this.toDexV2Order(order).nonce : order.clientNonce ?? undefined;
+    const nonces = new Set([nonceOf(sell), nonceOf(first)].filter(Boolean));
+
+    const more: OrderDoc[] = [];
+    let unfilled = sellRemaining - firstRemaining;
+
+    for (const buy of buys.slice(buys.indexOf(first) + 1)) {
+      if (unfilled <= 0n || more.length + 1 >= MAX_SELLS_PER_SETTLEMENT) break;
+      if (taken.has(buy._id!) || this.health.isOrderBackedOff(buy._id!, now) || this.health.isPairBlocked(buy._id!, sell._id!, now)) continue;
+
+      const buyPriceNum = BigInt(buy.priceNum ?? buy.pricePerToken.toString());
+      const buyPriceDen = BigInt(buy.priceDen ?? 1) || 1n;
+      if (sell.kind !== "MARKET" && buyPriceNum * sellPriceDen < sellPriceNum * buyPriceDen) break; // later buys bid even less
+      if (!canBeMaker(buy)) break;
+
+      const buyRemaining = this.remainingBaseOf(buy);
+      const fillBase = unfilled < buyRemaining ? unfilled : buyRemaining;
+      if (fillBase < buyRemaining && (fillBase < BigInt(buy.minFill ?? 1) || !this.canBuyOrderPartialFill(buy))) {
+        continue;
+      }
+
+      const nonce = nonceOf(buy);
+      if (nonce) {
+        if (nonces.has(nonce)) continue;
+        nonces.add(nonce);
+      }
+
+      more.push(buy);
       unfilled -= fillBase;
     }
 
@@ -947,10 +1117,56 @@ export default class DexOrderBot implements DexOrderBotTrait {
     const offer = BigInt(buy.remainingOffer ?? buy.remainingAmount ?? 0);
     const costBudget = BigInt(buy.costBudget ?? 100n * 100_000_000n);
     const feeReserve = BigInt(buy.feeReserve ?? 0n);
-    // V2 buy order cell needs ~284 CKB occupied + costBudget + offer + feeReserve.
-    // To support a partial fill, it must also have capacity for the token payout cell (at least 61 CKB, typically ~142 CKB).
-    const minNeededForPartialFill = 284_0000_0000n + costBudget + offer + feeReserve + 61_0000_0000n;
-    return capacity >= minNeededForPartialFill;
+
+    const orderOccupied =
+      buy.lockScript?.codeHash && buy.lockScript?.args
+        ? ccc.CellOutput.from({ lock: buy.lockScript as ccc.ScriptLike }, "0x").capacity
+        : 284_0000_0000n;
+
+    let baseType: ccc.ScriptLike | undefined = buy.typeScript as ccc.ScriptLike | undefined;
+    if (!baseType) {
+      try {
+        const deployment = getDeployment(this.config?.ckbNetwork ?? "testnet");
+        if (deployment?.assets?.[0]) {
+          baseType = getAssetType(deployment, deployment.assets[0].id);
+        }
+      } catch {
+        // Fallback to standard xUDT payout occupied capacity below.
+      }
+    }
+
+    const payoutOccupied =
+      buy.ownerLock?.codeHash && baseType
+        ? ccc.CellOutput.from(
+            { lock: buy.ownerLock as ccc.ScriptLike, type: baseType },
+            ("0x" + "00".repeat(16)) as Hex,
+          ).capacity
+        : 142_0000_0000n;
+
+    return capacity >= orderOccupied + costBudget + offer + feeReserve + payoutOccupied;
+  }
+
+  private canSellOrderPartialFill(sell: OrderDoc, fillQuote: bigint, fee: bigint = 0n): boolean {
+    if (sell.capacity === undefined || sell.capacity === null) {
+      return true;
+    }
+    const capacity = BigInt(sell.capacity);
+    const costBudget = BigInt(sell.costBudget ?? 100n * 100_000_000n);
+
+    const orderOccupied =
+      sell.lockScript?.codeHash && sell.lockScript?.args && sell.typeScript?.codeHash
+        ? ccc.CellOutput.from(
+            { lock: sell.lockScript as ccc.ScriptLike, type: sell.typeScript as ccc.ScriptLike },
+            ("0x" + "00".repeat(16)) as Hex,
+          ).capacity
+        : 369_0000_0000n;
+
+    const payoutOccupied = sell.ownerLock?.codeHash
+      ? ccc.CellOutput.from({ lock: sell.ownerLock as ccc.ScriptLike }, "0x").capacity
+      : 61_0000_0000n;
+
+    const spare = capacity - orderOccupied - costBudget;
+    return spare + (fillQuote - fee) >= payoutOccupied;
   }
 
   /**
@@ -1091,14 +1307,22 @@ export default class DexOrderBot implements DexOrderBotTrait {
     const live = new Set(this._pendingPairOrders.map((order) => order._id!));
     this.health.prune(live);
 
-    for (const { buy, sell, moreSells = [] } of this.findMatches(this._pendingPairOrders).slice(0, MAX_MATCHES_PER_TICK)) {
+    for (const { buy, sell, moreSells = [], moreBuys = [] } of this.findMatches(this._pendingPairOrders).slice(0, MAX_MATCHES_PER_TICK)) {
       try {
-        const txHash = await this.executeTrade(buy, sell, ...moreSells);
-        this.health.recordSuccess(buy._id!, sell._id!);
-        const offered = moreSells.length > 0 ? ` and up to ${moreSells.length} more sell(s)` : "";
-        console.info(`DexOrderBot matched buy ${buy._id} with sell ${sell._id}${offered}: ${txHash}`);
+        if (moreBuys.length > 0) {
+          const txHash = await this.executeTrade(buy, sell, ...moreBuys);
+          for (const leg of [buy, ...moreBuys]) this.health.recordSuccess(leg._id!, sell._id!);
+          console.info(`DexOrderBot matched sell ${sell._id} with buy ${buy._id} and up to ${moreBuys.length} more buy(s): ${txHash}`);
+        } else {
+          const txHash = await this.executeTrade(buy, sell, ...moreSells);
+          for (const leg of [sell, ...moreSells]) this.health.recordSuccess(buy._id!, leg._id!);
+          const offered = moreSells.length > 0 ? ` and up to ${moreSells.length} more sell(s)` : "";
+          console.info(`DexOrderBot matched buy ${buy._id} with sell ${sell._id}${offered}: ${txHash}`);
+        }
       } catch (err) {
-        if (moreSells.length > 0) {
+        if (moreBuys.length > 0) {
+          await this.handleBatchFailure(sell, [buy, ...moreBuys], err);
+        } else if (moreSells.length > 0) {
           await this.handleBatchFailure(buy, [sell, ...moreSells], err);
         } else {
           await this.handleMatchFailure(buy, sell, err);
@@ -1108,22 +1332,90 @@ export default class DexOrderBot implements DexOrderBotTrait {
   }
 
   /**
-   * A failed batch cannot be blamed on one leg, so no sell is penalized. A buy that can be partially
-   * filled retries one sell at a time; one that cannot keeps batching, after a growing delay.
+   * Permissionlessly refunds expired V2 orders (`refundAfter` elapsed) back to their makers so
+   * stale cells never linger on-chain or in the orderbook.
    */
-  private async handleBatchFailure(buy: OrderDoc, sells: OrderDoc[], err: unknown): Promise<void> {
+  async refundExpiredOrders(): Promise<number> {
+    const candidates = await Order.find({
+      status: "LIVE",
+      orderVersion: 2,
+      refundAfter: { $exists: true, $nin: [null, "", "0"] },
+    });
+    if (candidates.length === 0) return 0;
+
+    const tipHeader = await this.client.getTipHeader();
+    const chainTimeSec = BigInt(tipHeader.timestamp) / 1000n;
+    let refunded = 0;
+
+    for (const order of candidates) {
+      const deadline = BigInt(order.refundAfter ?? 0);
+      // CKB enforces median block time against `since`; allow a 10-minute buffer past deadline.
+      if (deadline <= 0n || chainTimeSec < deadline + 600n) continue;
+      if (this.health.isOrderQuarantined(order._id!)) continue;
+
+      try {
+        if (!(await this.checkOrderLiveness(order))) continue;
+
+        const tx = buildV2TimedRefund({
+          order: {
+            order: this.toDexV2Order(order),
+            outPoint: {
+              txHash: order.outPoint!.txHash,
+              index: Number(order.outPoint!.index),
+            },
+            cellCapacity: BigInt(order.capacity),
+            ownerLock: order.ownerLock as ccc.ScriptLike,
+            orderLock: order.lockScript as ccc.ScriptLike,
+            typeScript: order.typeScript as ccc.ScriptLike | undefined,
+            cellData: (order.cellData ?? "0x") as Hex,
+          },
+          dexOrderLockCellDep: this.dexCellDeps[0],
+          xudtCellDeps: this.xudtCellDeps,
+        });
+
+        const txHash = await this.submit(tx);
+        console.info(`DexOrderBot refunded expired order ${order._id}: ${txHash}`);
+        this.health.quarantineOrder(order._id!, 5 * 60_000);
+        refunded++;
+      } catch (err) {
+        console.warn(`DexOrderBot timed refund failed for ${order._id}:`, err);
+        this.health.quarantineOrder(order._id!);
+      }
+    }
+
+    return refunded;
+  }
+
+  /**
+   * A failed batch cannot be blamed on one leg, so no maker is penalized. A taker that can be partially
+   * filled retries one maker at a time; one that cannot keeps batching, after a growing delay.
+   */
+  private async handleBatchFailure(taker: OrderDoc, makers: OrderDoc[], err: unknown): Promise<void> {
+    let canPartial: boolean;
+    if (taker.direction === "BID") {
+      canPartial = this.canBuyOrderPartialFill(taker);
+    } else {
+      const first = makers[0];
+      const firstFill = this.remainingBaseOf(taker) < this.remainingBaseOf(first)
+        ? this.remainingBaseOf(taker)
+        : this.remainingBaseOf(first);
+      const firstQuote = (firstFill * BigInt(first.priceNum ?? first.pricePerToken.toString())) / (BigInt(first.priceDen ?? 1) || 1n);
+      const firstFee = (firstQuote * 20n) / BPS;
+      canPartial = this.canSellOrderPartialFill(taker, firstQuote, firstFee);
+    }
+
     let fallback: string;
-    if (this.canBuyOrderPartialFill(buy)) {
-      this.health.disableBatching(buy._id!);
+    if (canPartial) {
+      this.health.disableBatching(taker._id!);
       fallback = "falling back to single matches";
     } else {
-      fallback = `retrying the batch in ${this.health.recordBatchFailure(buy._id!)}ms or later`;
+      fallback = `retrying the batch in ${this.health.recordBatchFailure(taker._id!)}ms or later`;
     }
     const code = err instanceof AppError ? err.code : undefined;
     if (code === "ORDER_SPENT" || code === "COMPETING_SETTLEMENT") {
-      await Promise.allSettled([buy, ...sells].map((order) => this.checkOrderLiveness(order)));
+      await Promise.allSettled([taker, ...makers].map((order) => this.checkOrderLiveness(order)));
     }
-    console.error(`DexOrderBot batch settlement for buy ${buy._id} failed; ${fallback}:`, err);
+    console.error(`DexOrderBot batch settlement for ${taker.direction === "BID" ? "buy" : "sell"} ${taker._id} failed; ${fallback}:`, err);
   }
 
   /** One failed pair must only penalize itself (or its provably unsettleable order), never the book. */

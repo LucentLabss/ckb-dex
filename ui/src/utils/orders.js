@@ -125,6 +125,12 @@ export function toOrderRow(doc, token) {
     price = amount ? total / amount : 0;
   }
 
+  const lowBudget =
+    isV2 &&
+    doc.status === "LIVE" &&
+    doc.costBudget !== undefined &&
+    BigInt(doc.costBudget) < 3_100_000_000n;
+
   return {
     id: doc._id ?? `${doc.outPoint.txHash}:${doc.outPoint.index}`,
     pair: `${token?.symbol ?? "xUDT"}/CKB`,
@@ -133,7 +139,7 @@ export function toOrderRow(doc, token) {
     price,
     amount,
     total,
-    status: STATUS_LABELS[doc.status] ?? doc.status,
+    status: lowBudget ? "Budget low (Cancel)" : (STATUS_LABELS[doc.status] ?? doc.status),
     rawStatus: doc.status,
     cancellable: doc.status === "LIVE",
     time: new Date(doc.createdAt ?? Date.now()),

@@ -2,6 +2,7 @@
 import { getDeployment } from "../../../shared/deployment.mjs";
 import OrderModel, { OrderStatus } from "../models/order.js";
 import TradeModel from "../models/trade.js";
+import { RealtimeBroadcaster } from "./realtime.js";
 
 export async function backfillSortKeys(): Promise<{ orders: number; trades: number }> {
   const orders = await OrderModel.updateMany(
@@ -39,6 +40,7 @@ export async function dropUniqueSettlementIndex(): Promise<boolean> {
 }
 
 const ACTIVE_STATUSES: OrderStatus[] = ["DISCOVERED", "LIVE", "RESERVED", "PENDING", "SETTLEMENT_SUBMITTED"];
+const RETIRED_ORDER_IDS = ["0xe823837a488a15bc46f1b999cafa47ea187b0ccae1004eb15a711b063576950b:1"];
 
 /** Marks open orders from retired DEX script or market config hashes as INVALID so they leave the orderbook. */
 export async function cleanupObsoleteOrders(config: {
@@ -48,6 +50,9 @@ export async function cleanupObsoleteOrders(config: {
   const staleConditions: Record<string, unknown>[] = [
     { "lockScript.codeHash": { $ne: config.dexOrderLockScript.codeHash } },
   ];
+  if (RETIRED_ORDER_IDS.length > 0) {
+    staleConditions.push({ _id: { $in: RETIRED_ORDER_IDS } });
+  }
 
   try {
     const deployment = getDeployment(config.ckbNetwork);
@@ -66,4 +71,23 @@ export async function cleanupObsoleteOrders(config: {
     { $set: { status: "INVALID", reservedUntil: null, pendingTxHash: null } },
   );
   return res.modifiedCount;
+}
+
+/** Marks a single active order as INVALID and notifies subscribed orderbook/maker channels. */
+export async function invalidateOrder(orderId: string): Promise<boolean> {
+  const order = await OrderModel.findById(orderId, { xudtTypeHash: 1, ownerLockHash: 1 }).lean();
+  if (!order) return false;
+
+  const res = await OrderModel.updateOne(
+    { _id: orderId, status: { $in: ACTIVE_STATUSES } },
+    { $set: { status: "INVALID", reservedUntil: null, pendingTxHash: null } },
+  );
+  if (res.modifiedCount === 0) return false;
+
+  const realtime = RealtimeBroadcaster.getInstance();
+  await Promise.allSettled([
+    order.xudtTypeHash ? realtime.emitOrderbook(order.xudtTypeHash) : Promise.resolve(),
+    order.ownerLockHash ? realtime.emitMakerOrders(order.ownerLockHash) : Promise.resolve(),
+  ]);
+  return true;
 }

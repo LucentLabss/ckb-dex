@@ -67,11 +67,16 @@ export class MatchHealth {
   }
 
   isBuyBackedOff(buyId: string, now: number = Date.now()): boolean {
-    return (this.batchBackoffs.get(buyId)?.until ?? 0) > now;
+    return this.isOrderBackedOff(buyId, now);
+  }
+
+  isOrderBackedOff(orderId: string, now: number = Date.now()): boolean {
+    return (this.batchBackoffs.get(orderId)?.until ?? 0) > now;
   }
 
   recordSuccess(buyId: string, sellId: string): void {
     this.batchBackoffs.delete(buyId);
+    this.batchBackoffs.delete(sellId);
     this.pairs.delete(MatchHealth.pairKey(buyId, sellId));
   }
 

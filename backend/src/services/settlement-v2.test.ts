@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildV2Settlement, SettlementInputOrder } from "./settlement-v2.js";
+import {
+  buildV2Settlement,
+  buildV2TimedRefund,
+  ABSOLUTE_TIMESTAMP_SINCE_FLAG,
+  SettlementInputOrder,
+} from "./settlement-v2.js";
 import {
   DexV2Order,
   DexV2MarketConfig,
@@ -475,4 +480,86 @@ test("buildV2Settlement fills several makers at their own prices and leaves the 
 
 test("buildV2Settlement rejects makers left over after the taker is filled", () => {
   assert.throws(() => buildV2Settlement(batchFixture([800n, 100n], [50n, 50n], 800n)), /must be positive/);
+});
+
+test("buildV2TimedRefund builds valid timed refund tx for expired BUY and SELL orders", () => {
+  const deadline = 1_800_000_000n;
+  const buyInput: SettlementInputOrder = {
+    order: {
+      side: "BUY",
+      kind: "LIMIT",
+      owner: DUMMY_HASH_1,
+      market: DUMMY_HASH_2,
+      nonce: DUMMY_HASH_3,
+      priceNum: 50n,
+      priceDen: 1n,
+      initialBase: 100n,
+      remainingBase: 100n,
+      remainingOffer: 5_000n,
+      feeReserve: 10n,
+      costBudget: 50_000_000_000n,
+      maxNetworkFee: 10_000_000n,
+      maxRefundFee: 5_000_000n,
+      refundAfter: deadline,
+      minFill: 25n,
+    },
+    outPoint: { txHash: "0x" + "1".repeat(64), index: 0 },
+    cellCapacity: 500_0000_0000n,
+    ownerLock: { codeHash: DUMMY_HASH_1, hashType: "type", args: "0x" + "11".repeat(20) },
+    cellData: "0x",
+  };
+
+  const buyTx = buildV2TimedRefund({
+    order: buyInput,
+    dexOrderLockCellDep: dummyCellDep,
+    xudtCellDeps: [dummyCellDep],
+  });
+  assert.equal(buyTx.inputs.length, 1);
+  assert.equal(buyTx.inputs[0].since, ABSOLUTE_TIMESTAMP_SINCE_FLAG | deadline);
+  assert.equal(buyTx.outputs.length, 1);
+  assert.equal(buyTx.outputs[0].type, undefined);
+  assert.ok(buyTx.outputs[0].capacity < buyInput.cellCapacity);
+
+  const sellInput: SettlementInputOrder = {
+    ...buyInput,
+    order: { ...buyInput.order, side: "SELL", remainingOffer: 100n, feeReserve: 0n },
+    typeScript: { codeHash: DUMMY_HASH_4, hashType: "type", args: "0x" + "99".repeat(32) },
+    cellData: ("0x" + "64" + "00".repeat(15)) as Hex,
+  };
+  const sellTx = buildV2TimedRefund({
+    order: sellInput,
+    dexOrderLockCellDep: dummyCellDep,
+    xudtCellDeps: [dummyCellDep],
+  });
+  assert.equal(sellTx.inputs[0].since, ABSOLUTE_TIMESTAMP_SINCE_FLAG | deadline);
+  assert.ok(sellTx.outputs[0].type);
+  assert.equal(sellTx.outputsData[0], sellInput.cellData);
+});
+
+test("buildV2TimedRefund rejects orders with refundAfter == 0 or insufficient maxRefundFee", () => {
+  const zeroDeadline: SettlementInputOrder = {
+    order: {
+      side: "BUY", kind: "LIMIT", owner: DUMMY_HASH_1, market: DUMMY_HASH_2, nonce: DUMMY_HASH_3,
+      priceNum: 50n, priceDen: 1n, initialBase: 100n, remainingBase: 100n, remainingOffer: 5_000n,
+      feeReserve: 10n, costBudget: 50_000_000_000n, maxNetworkFee: 10_000_000n,
+      maxRefundFee: 5_000_000n, refundAfter: 0n, minFill: 25n,
+    },
+    outPoint: { txHash: "0x" + "1".repeat(64), index: 0 },
+    cellCapacity: 500_0000_0000n,
+    ownerLock: { codeHash: DUMMY_HASH_1, hashType: "type", args: "0x" + "11".repeat(20) },
+    cellData: "0x",
+  };
+  assert.throws(
+    () => buildV2TimedRefund({ order: zeroDeadline, dexOrderLockCellDep: dummyCellDep, xudtCellDeps: [] }),
+    /valid timed refund deadline/,
+  );
+
+  const tinyFeeBudget: SettlementInputOrder = {
+    ...zeroDeadline,
+    order: { ...zeroDeadline.order, refundAfter: 1_800_000_000n, maxRefundFee: 10n },
+  };
+  assert.throws(
+    () => buildV2TimedRefund({ order: tinyFeeBudget, dexOrderLockCellDep: dummyCellDep, xudtCellDeps: [] }),
+    /exceeds order refund budget/,
+  );
 });

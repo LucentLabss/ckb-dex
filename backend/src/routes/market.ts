@@ -68,26 +68,48 @@ router.get("/markets", async (_req: Request, res: Response) => {
   });
 });
 
+const MIN_V2_SETTLEMENT_COST_BUDGET_NUM = 3_100_000_000;
+
+/** Excludes V2 orders whose costBudget can no longer fund a settlement's treasury storage share. */
+const matchableV2Filter = {
+  $or: [
+    { orderVersion: { $ne: 2 } },
+    { costBudget: { $exists: false } },
+    {
+      $expr: {
+        $gte: [
+          { $convert: { input: "$costBudget", to: "long", onError: 0, onNull: 0 } },
+          MIN_V2_SETTLEMENT_COST_BUDGET_NUM,
+        ],
+      },
+    },
+  ],
+};
+
 router.get("/order-book", async (req: Request, res: Response) => {
   const query = orderBookQuerySchema.parse(req.query);
   const cursor = decodeCursor(query.cursor, orderBookCursor);
 
   // Asks ascend and bids descend by price; ties resolve by chain order (price-time priority).
   const priceDirection = query.direction === "BID" ? -1 : 1;
-  const filter: Record<string, unknown> = { status: "LIVE" };
-  if (query.xudtTypeHash) filter.xudtTypeHash = assetFilter(query.xudtTypeHash);
-  if (query.direction) filter.direction = query.direction;
+  const conditions: Record<string, unknown>[] = [{ status: "LIVE" }, matchableV2Filter];
+  if (query.xudtTypeHash) conditions.push({ xudtTypeHash: assetFilter(query.xudtTypeHash) });
+  if (query.direction) conditions.push({ direction: query.direction });
 
   if (cursor) {
     const price = mongoose.Types.Decimal128.fromString(cursor.p);
     const pastPrice = { [priceDirection === 1 ? "$gt" : "$lt"]: price };
-    filter.$or = [
-      { priceValue: pastPrice },
-      { priceValue: price, blockNum: { $gt: cursor.b } },
-      { priceValue: price, blockNum: cursor.b, txIdx: { $gt: cursor.t } },
-      { priceValue: price, blockNum: cursor.b, txIdx: cursor.t, _id: { $gt: cursor.i } },
-    ];
+    conditions.push({
+      $or: [
+        { priceValue: pastPrice },
+        { priceValue: price, blockNum: { $gt: cursor.b } },
+        { priceValue: price, blockNum: cursor.b, txIdx: { $gt: cursor.t } },
+        { priceValue: price, blockNum: cursor.b, txIdx: cursor.t, _id: { $gt: cursor.i } },
+      ],
+    });
   }
+
+  const filter = { $and: conditions };
 
   const rows = await OrderModel.find(filter)
     .sort({ priceValue: priceDirection, blockNum: 1, txIdx: 1, _id: 1 })

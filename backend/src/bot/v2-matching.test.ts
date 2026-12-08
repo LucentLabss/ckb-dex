@@ -470,3 +470,75 @@ test("a buy that can only be filled by a batch retries the batch after a growing
   assert.equal(await tickAfter(1), 3);
   assert.deepEqual(attempts, Array(3).fill(["buy", "a", "b"]));
 });
+
+const sellLegs = (bot: DexOrderBot, orders: OrderDoc[]) =>
+  bot.findMatches(orders).map(({ buy, sell, moreBuys = [] }) => [sell._id, buy, ...moreBuys].map((o) => typeof o === "string" ? o : o!._id));
+
+test("findMatches fills one sell from several resting buys, highest price first", () => {
+  const orders = [
+    v2Doc("b51", "BID", 400, 51, 3),
+    v2Doc("b55", "BID", 300, 55, 2),
+    v2Doc("b53", "BID", 300, 53, 1),
+    v2Doc("b49", "BID", 400, 49, 4),
+    v2Doc("sell", "ASK", 800, 50, 10),
+  ];
+  assert.deepEqual(sellLegs(bareBot(), orders), [["sell", "b55", "b53", "b51"]]);
+});
+
+test("findMatches caps sell batch at 15 buys and stops at price limit or newer buy", () => {
+  const buys = Array.from({ length: 18 }, (_, i) => v2Doc(`b${i}`, "BID", 100, 55, i + 1));
+  const matches = sellLegs(bareBot(), [...buys, v2Doc("bigSell", "ASK", 5000, 50, 100), v2Doc("nextSell", "ASK", 5000, 51, 101)]);
+  assert.deepEqual(matches.map((match) => [match[0], match.length - 1]), [["bigSell", 15], ["nextSell", 3]]);
+
+  const newer = [
+    v2Doc("b1", "BID", 200, 55, 1),
+    v2Doc("bNewer", "BID", 200, 54, 11),
+    v2Doc("b3", "BID", 200, 53, 2),
+    v2Doc("sell", "ASK", 800, 50, 10),
+  ];
+  assert.deepEqual(sellLegs(bareBot(), newer), [["sell", "b1"]]);
+});
+
+test("findMatches allows a capacity-exhausted resting buy to batch newer sells for a full fill", () => {
+  const tightBuy = v2Doc("buy", "BID", 500, 55, 10, { capacity: "1" });
+  const newerSells = [
+    v2Doc("s1", "ASK", 250, 50, 20),
+    v2Doc("s2", "ASK", 250, 52, 21),
+  ];
+  assert.deepEqual(legs(bareBot(), [tightBuy, ...newerSells]), [["buy", "s1", "s2"]]);
+});
+
+test("findMatches rejects a BUY with only 80 CKB spare capacity from partial fills (needs >= 142 CKB xUDT payout)", () => {
+  // 284 (order) + 100 (costBudget) + 100 (offer) + 1 (feeReserve) + 80 (spare < 142) = 565 CKB
+  const tightBuy = v2Doc("buy", "BID", 500, 55, 10, {
+    capacity: (565n * CKB).toString(),
+    costBudget: (100n * CKB).toString(),
+    remainingOffer: (100n * CKB).toString(),
+    feeReserve: (1n * CKB).toString(),
+  });
+  const smallSell = v2Doc("s1", "ASK", 250, 50, 1);
+  assert.deepEqual(legs(bareBot(), [tightBuy, smallSell]), []);
+});
+
+test("findMatches batches small BUYs so a tight SELL can reach payout cell capacity or full fill", () => {
+  // Sell cell at exact minimum (no payout buffer): 369 + 100 = 469 CKB.
+  // Each small BUY only offers 35 CKB (< 61 CKB), so single partial fails,
+  // but batching two BUYs gives 70 CKB >= 61 CKB payout cell!
+  const tightSell = v2Doc("sell", "ASK", 500, 100_000_000, 10, {
+    capacity: (469n * CKB).toString(),
+    costBudget: (100n * CKB).toString(),
+    minFill: "1",
+  });
+  const b1 = v2Doc("b1", "BID", 35, 100_000_000, 20, { minFill: "1" }); // 35 CKB
+  assert.deepEqual(sellLegs(bareBot(), [tightSell, b1]), []);
+
+  const b2 = v2Doc("b2", "BID", 35, 100_000_000, 21, { minFill: "1" }); // +35 CKB = 70 CKB
+  assert.deepEqual(sellLegs(bareBot(), [tightSell, b1, b2]), [["sell", "b1", "b2"]]);
+});
+
+test("findMatches checks taker minFill across the whole batch rather than rejecting smaller individual legs", () => {
+  const bigBuy = v2Doc("buy", "BID", 500, 55, 10, { minFill: "300" });
+  const s1 = v2Doc("s1", "ASK", 150, 50, 1, { minFill: "100" });
+  const s2 = v2Doc("s2", "ASK", 200, 51, 2, { minFill: "100" });
+  assert.deepEqual(legs(bareBot(), [bigBuy, s1, s2]), [["buy", "s1", "s2"]]);
+});

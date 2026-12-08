@@ -7,6 +7,7 @@ import {
   DexV2MarketConfig,
   DexV2Fill,
   encodeDexV2Order,
+  encodeDexV2RefundWitness,
   encodeDexV2SettlementWitness,
   ceilDiv,
   INDEX_NONE,
@@ -372,4 +373,90 @@ export function buildV2Settlement(params: BuildSettlementParams): BuiltSettlemen
     treasuryOutputIndex,
     totalFees,
   };
+}
+
+export const ABSOLUTE_TIMESTAMP_SINCE_FLAG = 0x4000_0000_0000_0000n;
+
+export interface BuildTimedRefundParams {
+  order: SettlementInputOrder;
+  dexOrderLockCellDep: ccc.CellDepLike;
+  xudtCellDeps: ccc.CellDepLike[];
+  networkFeeRate?: bigint;
+}
+
+/**
+ * Builds a permissionless V2 timed refund transaction (action = 2) for an expired order,
+ * returning the cell's CKB/tokens back to `order.ownerLock` once `refundAfter` has passed.
+ */
+export function buildV2TimedRefund(params: BuildTimedRefundParams): ccc.Transaction {
+  const { order } = params;
+  const refundAfter = order.order.refundAfter;
+  if (refundAfter <= 0n || refundAfter >= (1n << 56n)) {
+    throw new AppError(400, "order does not have a valid timed refund deadline");
+  }
+
+  const isSell = order.order.side === "SELL";
+  const ownerLock = ccc.Script.from(order.ownerLock);
+  const outputType = isSell && order.typeScript ? ccc.Script.from(order.typeScript) : undefined;
+  const outputData: Hex = isSell ? order.cellData : "0x";
+
+  const occupied = ccc.CellOutput.from(
+    { lock: ownerLock, type: outputType },
+    outputData,
+  ).capacity;
+
+  const cellDeps: ccc.CellDepLike[] = [
+    params.dexOrderLockCellDep,
+    ...(isSell ? params.xudtCellDeps : []),
+  ];
+
+  const buildWithFee = (refundFee: bigint) => {
+    const tx = ccc.Transaction.from({
+      inputs: [
+        {
+          previousOutput: {
+            txHash: order.outPoint.txHash,
+            index: order.outPoint.index,
+          },
+          since: ABSOLUTE_TIMESTAMP_SINCE_FLAG | refundAfter,
+        },
+      ],
+      outputs: [
+        {
+          lock: ownerLock,
+          type: outputType,
+          capacity: order.cellCapacity - refundFee,
+        },
+      ],
+      outputsData: [outputData],
+    });
+    tx.addCellDeps(cellDeps);
+    tx.witnesses = [
+      ccc.hexFrom(
+        ccc.WitnessArgs.from({
+          lock: encodeDexV2RefundWitness({
+            action: "REFUND",
+            refundOutputIndex: 0,
+            networkFee: refundFee,
+          }),
+        }).toBytes(),
+      ),
+    ];
+    return tx;
+  };
+
+  const probe = buildWithFee(0n);
+  const feeRate = params.networkFeeRate ?? 1_000n;
+  const txBytes = BigInt(probe.toBytes().length + 4);
+  const minFee = (txBytes * feeRate + 999n) / 1000n;
+  const refundFee = minFee > 1_000n ? minFee : 1_000n;
+
+  if (refundFee > order.order.maxRefundFee || refundFee > order.order.costBudget) {
+    throw new AppError(400, `timed refund fee ${refundFee} exceeds order refund budget`);
+  }
+  if (order.cellCapacity < refundFee || order.cellCapacity - refundFee < occupied) {
+    throw new AppError(400, "order cell capacity is insufficient to cover timed refund fee");
+  }
+
+  return buildWithFee(refundFee);
 }
