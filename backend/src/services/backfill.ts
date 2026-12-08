@@ -40,7 +40,7 @@ export async function dropUniqueSettlementIndex(): Promise<boolean> {
 }
 
 const ACTIVE_STATUSES: OrderStatus[] = ["DISCOVERED", "LIVE", "RESERVED", "PENDING", "SETTLEMENT_SUBMITTED"];
-const RETIRED_ORDER_IDS = ["0xe823837a488a15bc46f1b999cafa47ea187b0ccae1004eb15a711b063576950b:1"];
+const RETIRED_ORDER_IDS: string[] = [];
 
 /** Marks open orders from retired DEX script or market config hashes as INVALID so they leave the orderbook. */
 export async function cleanupObsoleteOrders(config: {
@@ -73,14 +73,17 @@ export async function cleanupObsoleteOrders(config: {
   return res.modifiedCount;
 }
 
-/** Marks a single active order as INVALID and notifies subscribed orderbook/maker channels. */
-export async function invalidateOrder(orderId: string): Promise<boolean> {
+async function updateOrderStatusAndNotify(
+  filter: Record<string, unknown>,
+  orderId: string,
+  status: OrderStatus,
+): Promise<boolean> {
   const order = await OrderModel.findById(orderId, { xudtTypeHash: 1, ownerLockHash: 1 }).lean();
   if (!order) return false;
 
   const res = await OrderModel.updateOne(
-    { _id: orderId, status: { $in: ACTIVE_STATUSES } },
-    { $set: { status: "INVALID", reservedUntil: null, pendingTxHash: null } },
+    { _id: orderId, ...filter },
+    { $set: { status, reservedUntil: null, pendingTxHash: null } },
   );
   if (res.modifiedCount === 0) return false;
 
@@ -90,4 +93,18 @@ export async function invalidateOrder(orderId: string): Promise<boolean> {
     order.ownerLockHash ? realtime.emitMakerOrders(order.ownerLockHash) : Promise.resolve(),
   ]);
   return true;
+}
+
+/** Marks a single active order as INVALID and notifies subscribed orderbook/maker channels. */
+export async function invalidateOrder(orderId: string): Promise<boolean> {
+  return updateOrderStatusAndNotify({ status: { $in: ACTIVE_STATUSES } }, orderId, "INVALID");
+}
+
+/** Restores an unspent INVALID order back to LIVE and notifies subscribed orderbook/maker channels. */
+export async function restoreOrder(orderId: string): Promise<boolean> {
+  return updateOrderStatusAndNotify(
+    { status: "INVALID", spentAtBlock: { $exists: false } },
+    orderId,
+    "LIVE",
+  );
 }

@@ -3,7 +3,7 @@ import { createExpressServer } from "./app.js";
 import DexOrderBot from "./bot/index.js";
 import AppConfiguration from "./config.js";
 import { Database } from "./services/index.js";
-import { backfillSortKeys, cleanupObsoleteOrders, dropUniqueSettlementIndex } from "./services/backfill.js";
+import { backfillSortKeys, cleanupObsoleteOrders, dropUniqueSettlementIndex, restoreOrder } from "./services/backfill.js";
 import { createChainVerification, registerChainVerification } from "./services/chain-verifier.js";
 import { Config } from "./types/index.js";
 
@@ -23,6 +23,10 @@ export let config: Config | undefined = undefined;
   const cleanedOrders = await cleanupObsoleteOrders(config);
   if (cleanedOrders > 0) {
     console.info(`Cleaned up ${cleanedOrders} obsolete order(s) from previous script/market versions`);
+  }
+  const testOrderId = "0xe823837a488a15bc46f1b999cafa47ea187b0ccae1004eb15a711b063576950b:1";
+  if (await restoreOrder(testOrderId)) {
+    console.info(`Restored order ${testOrderId} to LIVE`);
   }
 
   const app = createExpressServer(config, {
