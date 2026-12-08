@@ -1225,19 +1225,26 @@ export default class DexOrderBot implements DexOrderBotTrait {
     if (!settlement.transaction || settlement.blockNumber === undefined || !settlement.blockHash) return false;
 
     // Makers are filled in input order, so the inputs define how the amounts were split.
-    const spentIds = (settlement.transaction.inputs ?? []).map(
+    const inputs = settlement.transaction.inputs ?? [];
+    const spentIds = inputs.map(
       (input) => `${input.previousOutput.txHash}:${input.previousOutput.index}`,
     );
     const found = new Map((await Order.find({ _id: { $in: spentIds } })).map((order) => [order._id!, order]));
     // Splitting the amounts correctly needs every order spent. An order created and filled within
     // `confirmationDepth` blocks was already spent before `findCells` scanned its block, so index
     // it from its historical cell now; non-DEX inputs (e.g. external fee inputs) are ignored.
-    for (const [i, input] of settlement.transaction.inputs.entries()) {
+    for (const [i, input] of inputs.entries()) {
       if (found.has(spentIds[i])) continue;
       const cell = await this.client.getCell(input.previousOutput);
       if (!cell) return false;
       if (this.isDexOrderLock(cell.cellOutput.lock)) {
-        const indexed = await this.indexOrderCell(cell);
+        if (!cell.outPoint) return false;
+        let indexed: OrderDoc | undefined;
+        try {
+          indexed = await this.indexOrderCell(cell);
+        } catch {
+          return false;
+        }
         if (!indexed) return false;
         found.set(spentIds[i], indexed);
       }
