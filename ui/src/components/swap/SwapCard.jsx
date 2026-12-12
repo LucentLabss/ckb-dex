@@ -20,7 +20,8 @@ function toBaseInput(base, decimals, roundUp) {
  * Simple-mode swap card: "You pay" / "You receive" with a flip button. Either
  * field can be typed into; the other is filled from the live order book. It
  * drives the same market-order form as Pro mode, so review, signing and
- * validation are shared.
+ * validation are shared. An amount bigger than the book isn't refused: the
+ * order fills what it can now and the rest waits in the book until matched.
  */
 export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
   const { connected, connect, token, balance, tokenBalance } = useWallet();
@@ -36,8 +37,8 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
       }),
     [onReview]
   );
-  const form = useOrderForm({ onReview: review, onDraftReady });
-  const { side, setSide, quote, shortfall, values, setField, invalid, submit } = form;
+  const form = useOrderForm({ onReview: review, onDraftReady, allowResting: true });
+  const { side, setSide, quote, restPrice, shortfall, values, setField, invalid, submit } = form;
   // Which box the user typed into; the other one is derived.
   const [edited, setEdited] = useState("pay");
 
@@ -61,14 +62,15 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
       // "5." and "5.0" mean 5; the order form rejects decimals the token doesn't have.
       baseText = text.trim().replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
     } else {
-      const inv = baseForQuote({ side, ckb: typed, asks, bids });
+      const inv = baseForQuote({ side, ckb: typed, asks, bids, restPrice });
       short = inv.short;
       baseText = inv.base > 0 ? toBaseInput(inv.base, decimals, !isBuy) : "";
     }
   }
 
   /**
-   * Why a valid amount can't be quoted: "liquidity" (the book can't cover it),
+   * Why a valid amount can't be quoted: "liquidity" (no orders and no price to
+   * rest at, so nothing to price the order with),
    * "tooSmall" (rounds to zero tokens) or "tooPrecise" (more decimals than the
    * token has). Nothing while the market itself is unavailable; the button says so.
    */
@@ -92,6 +94,10 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
 
   const best = isBuy ? bestAsk : bestBid;
   const insufficient = quoted && Boolean(shortfall);
+  // Part (or all) of the order will wait in the book for a counter-order.
+  const resting = quoted && quote.rest > 0;
+  // A partial fill must be at least a quarter of the order (the order's minFill), or nothing fills now.
+  const startsNow = resting && quote.fillNow > 0 && quote.fillNow >= Number(baseText) / 4;
 
   const onType = (box) => (e) => {
     // A derived box shows "≈ 1,234.5"; editing it starts from the plain number.
@@ -122,14 +128,13 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
         : tokenBalance !== null && `${fmtUnits(tokenBalance, decimals)} ${symbol}`;
 
   /**
-   * Most the book can fill right now, as a token input string ("" if none):
-   * all tradable sell orders when buying; all tradable buy orders when selling,
-   * capped at the wallet's balance so the suggestion is one the user can afford.
+   * Most the book can fill right now, as a token input string ("" if none),
+   * offered when part of the order would wait. Capped at the wallet's balance
+   * when selling so the suggestion is one the user can afford.
    */
   const maxFillable = (() => {
-    if (problem !== "liquidity") return "";
-    const levels = (isBuy ? asks : bids).filter((r) => !r.pending && !r.settling && r.amount > 0);
-    let base = levels.reduce((sum, r) => sum + r.amount, 0);
+    if (!resting || !quote.fillNow) return "";
+    let base = quote.fillNow;
     if (!isBuy && tokenBalance !== null) base = Math.min(base, Number(fmtUnits(tokenBalance, decimals, decimals).replace(/,/g, "")));
     const str = base > 0 ? toBaseInput(base, decimals, false) : "";
     return Number(str) > 0 ? str : "";
@@ -144,7 +149,7 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
   // CKB that buys (or sells for) the smallest unit of the token.
   const minCkb = best !== null ? best / 10 ** decimals : null;
   const problemText = {
-    liquidity: `There isn't enough ${isBuy ? `${symbol} for sale` : `demand for ${symbol}`} right now to fill this amount. Try a smaller amount.`,
+    liquidity: `No one is trading ${symbol} yet, so there's no price to swap at. Place a limit order in Pro mode.`,
     tooSmall:
       minCkb !== null
         ? `Amount too small. Enter at least ${fmtPriceAuto(minCkb)} CKB.`
@@ -161,10 +166,12 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
       : !typedValid
         ? "Enter an amount"
         : problem === "liquidity"
-          ? `Not enough ${isBuy ? symbol : "CKB"} available`
+          ? "No price yet"
           : problem
             ? "Enter a valid amount"
-            : `Swap ${payAsset} for ${receiveAsset}`;
+            : resting
+              ? `Place ${isBuy ? "buy" : "sell"} order`
+              : `Swap ${payAsset} for ${receiveAsset}`;
 
   return (
     <section className="card swap" aria-labelledby="swap-title">
@@ -223,14 +230,26 @@ export default function SwapCard({ onReview, onDraftReady, onShowPro }) {
           {problemText && (
             <p className="swap-warn" role="alert">
               {problemText}
+            </p>
+          )}
+          {resting && (
+            <div className="swap-pending">
+              <p>
+                {startsNow
+                  ? `${fmtNum(quote.fillNow, decimals)} ${symbol} can fill now. The other ${fmtNum(quote.rest, decimals)} ${symbol} will wait in the order book until a ${isBuy ? "seller" : "buyer"} matches it.`
+                  : `There aren't enough ${isBuy ? "sellers" : "buyers"} right now. Your order will wait in the order book until it can be filled.`}
+              </p>
+              <small>
+                Not filled within 7 days? Your funds are returned automatically. You can also cancel it anytime in Pro mode.
+              </small>
               {maxFillable && (
                 <button type="button" className="swap-fill-max" onClick={fillMaxAvailable}>
                   {isBuy
-                    ? `Buy the ${fmtNum(Number(maxFillable), decimals)} ${symbol} available`
-                    : `Sell ${fmtNum(Number(maxFillable), decimals)} ${symbol}, the most buyers want`}
+                    ? `Only buy the ${fmtNum(Number(maxFillable), decimals)} ${symbol} available now`
+                    : `Only sell the ${fmtNum(Number(maxFillable), decimals)} ${symbol} buyers want now`}
                 </button>
               )}
-            </p>
+            </div>
           )}
         </dl>
 

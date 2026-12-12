@@ -22,9 +22,9 @@ import { toInputNumber } from "../utils/format.js";
  */
 const DRAFT_READY_DELAY_MS = 600;
 
-export function useOrderForm({ onReview, onDraftReady }) {
+export function useOrderForm({ onReview, onDraftReady, allowResting = false }) {
   const { token, lock, balance, tokenBalance } = useWallet();
-  const { marketPrice, asks, bids } = useMarket();
+  const { marketPrice, asks, bids, bestBid, bestAsk } = useMarket();
   const { notify } = useToast();
   const [side, setSide] = useState("buy");
   const [type, setType] = useState("market");
@@ -52,8 +52,16 @@ export function useOrderForm({ onReview, onDraftReady }) {
     setInvalid(null);
   };
 
+  /**
+   * With `allowResting` (simple mode), a market order bigger than the book still
+   * goes through: the remainder waits in the book. When the opposite side is
+   * empty it joins the top of its own side, else the market price.
+   */
+  const restPrice = allowResting ? ((side === "buy" ? bestBid : bestAsk) ?? marketPrice ?? null) : null;
+
   /** Live quote for a market order, or null for a limit order. */
-  const quote = type === "market" ? quoteMarketOrder({ side, amount: values.amount, asks, bids, token }) : null;
+  const quote =
+    type === "market" ? quoteMarketOrder({ side, amount: values.amount, asks, bids, token, restPrice }) : null;
 
   /** The draft for the current inputs, or { field, error }. */
   const draftFromInputs = () => {
@@ -61,7 +69,14 @@ export function useOrderForm({ onReview, onDraftReady }) {
     if (quote.error) return quote;
     const draft = buildOrderDraft({ side, orderPrice: quote.limitPrice, amount: values.amount }, token);
     if (draft.error) return draft.field === "orderPrice" ? { field: "amount", error: draft.error } : draft;
-    return { ...draft, type: "market", avgPrice: quote.avgPrice, slippage: quote.slippage };
+    return {
+      ...draft,
+      type: "market",
+      avgPrice: quote.avgPrice,
+      slippage: quote.slippage,
+      fillNow: quote.fillNow,
+      rest: quote.rest,
+    };
   };
 
   /** The order as entered, or null if it isn't valid or affordable yet. Never notifies. */
@@ -128,5 +143,5 @@ export function useOrderForm({ onReview, onDraftReady }) {
     setInvalid(null);
   };
 
-  return { side, setSide, type, setType: changeType, quote, shortfall, values, setField, setPrice, invalid, submit, reset };
+  return { side, setSide, type, setType: changeType, quote, restPrice, shortfall, values, setField, setPrice, invalid, submit, reset };
 }

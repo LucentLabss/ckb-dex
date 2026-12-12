@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useWallet } from "../../context/WalletContext.jsx";
 import { useToast } from "../../context/ToastContext.jsx";
 import { ESTIMATED_ORDER_FEE, SETTLEMENT_FEE_RESERVE, sellOrderDeposit } from "../../services/ckb/dex.js";
-import { fmtCkb, fmtPriceAuto, fmtUnits, shortAddr } from "../../utils/format.js";
+import { fmtCkb, fmtNum, fmtPriceAuto, fmtUnits, shortAddr } from "../../utils/format.js";
 
 /**
  * Order review sheet. Slides up from the bottom-right over a blurred backdrop
@@ -86,7 +86,13 @@ export default function OrderConfirmModal({ draft, onPrepare, onConfirm, onClose
     ["Order type", isMarket ? "Market" : "Limit"],
     ...(isMarket
       ? [
-          ["Est. price", `≈ ${priceText(fmtPriceAuto(draft.avgPrice))}`, "Average across the orders it fills against now"],
+          [
+            "Est. price",
+            `≈ ${priceText(fmtPriceAuto(draft.avgPrice))}`,
+            draft.rest > 0
+              ? "Orders it fills against now, plus the waiting part at your price limit"
+              : "Average across the orders it fills against now",
+          ],
           [
             "Price limit",
             priceText(fmtUnits(draft.pricePerToken, 8, 8)),
@@ -158,7 +164,17 @@ export default function OrderConfirmModal({ draft, onPrepare, onConfirm, onClose
         </dl>
 
         <p className="sheet-note">
-          {isMarket ? (
+          {isMarket && draft.rest > 0 ? (
+            <>
+              ⓘ{" "}
+              {draft.fillNow > 0 && draft.fillNow >= (draft.fillNow + draft.rest) / 4
+                ? `About ${fmtNum(draft.fillNow, token.decimals)} ${token.symbol} can fill now. The rest`
+                : "There aren't enough orders to fill this right now, so the order"}{" "}
+              waits in the order book at your price limit until a {isBuy ? "seller" : "buyer"} matches it. If it isn't
+              filled within 7 days your funds are returned automatically, and you can cancel it anytime from Open
+              orders. Check every value above before signing — your wallet will ask you to approve the transaction.
+            </>
+          ) : isMarket ? (
             <>
               ⓘ Market orders are placed at your price limit so the matcher fills them against the best orders in
               the book. If the book moves past your limit before it fills, the order stays open — you can cancel it
