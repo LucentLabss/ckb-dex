@@ -1079,3 +1079,21 @@ body.modal-open {
 .swap-fill-max:hover {
   background: #146b5f;
 }
+.swap-pending {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  color: #cfe6ff;
+  font-size: 13px;
+}
+.swap-pending p {
+  margin: 0;
+}
+.swap-pending small {
+  display: block;
+  margin-top: 4px;
+  color: var(--mut);
+  font-size: 12px;
+}

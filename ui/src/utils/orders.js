@@ -181,23 +181,28 @@ const toPriceInput = (n) => n.toFixed(CKB_DECIMALS).replace(/\.?0+$/, "");
  * so a market order is a limit order priced to cross the book: it walks the
  * opposite side (best price first) until `amount` is covered, then pads the
  * worst price crossed by `slippage` so it stays marketable if the book moves.
- * Returns { avgPrice, total (CKB for the whole amount), worstPrice, limitPrice (string, CKB per token) }
- * or { field, error }.
+ *
+ * With `restPrice` (a reference CKB price, used only when the opposite side is
+ * empty), an amount the book can't cover is still quoted: the order fills what
+ * it can now and the rest waits in the book at the limit price until matched.
+ *
+ * Returns { avgPrice, total (estimated CKB for the whole amount), worstPrice,
+ * limitPrice (string, CKB per token), fillNow, rest } or { field, error }.
  */
-export function quoteMarketOrder({ side, amount, asks, bids, token, slippage = MARKET_SLIPPAGE }) {
+export function quoteMarketOrder({ side, amount, asks, bids, token, slippage = MARKET_SLIPPAGE, restPrice = null }) {
   const fail = (error) => ({ field: "amount", error });
   const wanted = Number(String(amount ?? "").trim());
   if (!String(amount ?? "").trim() || !Number.isFinite(wanted) || wanted <= 0) {
     return fail(`Enter how many ${token?.symbol ?? "tokens"} you want to ${side === "buy" ? "buy" : "sell"}.`);
   }
   const levels = (side === "buy" ? asks : bids).filter((r) => !r.pending && !r.settling && r.amount > 0);
-  if (!levels.length) {
+  if (!levels.length && !restPrice) {
     return fail(`There are no ${side === "buy" ? "sell" : "buy"} orders to fill against. Place a limit order instead.`);
   }
 
   let filled = 0;
   let cost = 0;
-  let worstPrice = levels[0].price;
+  let worstPrice = levels[0]?.price ?? null;
   for (const level of levels) {
     const take = Math.min(level.amount, wanted - filled);
     filled += take;
@@ -205,22 +210,36 @@ export function quoteMarketOrder({ side, amount, asks, bids, token, slippage = M
     worstPrice = level.price;
     if (filled >= wanted) break;
   }
+  if (filled < wanted && restPrice) {
+    // The book runs out: one order at one price, which fills what it can now and rests for the rest.
+    const limit = levels.length ? marketLimit(side, worstPrice, slippage) : restPrice;
+    const limitPrice = toPriceInput(limit);
+    const rest = wanted - filled;
+    const total = cost + rest * Number(limitPrice);
+    return { avgPrice: total / wanted, total, worstPrice, limitPrice, slippage, fillNow: filled, rest };
+  }
   if (filled < wanted) {
     return fail(
       `Only ${filled.toLocaleString("en-US", { maximumFractionDigits: token?.decimals ?? 8 })} ${token?.symbol ?? ""} is available on the other side of the book. Reduce the amount or place a limit order.`
     );
   }
 
-  const padded = side === "buy" ? worstPrice * (1 + slippage) : worstPrice * (1 - slippage);
-  return { avgPrice: cost / filled, total: cost, worstPrice, limitPrice: toPriceInput(padded), slippage };
+  const limitPrice = toPriceInput(marketLimit(side, worstPrice, slippage));
+  return { avgPrice: cost / filled, total: cost, worstPrice, limitPrice, slippage, fillNow: filled, rest: 0 };
 }
+
+/** Worst price a market order accepts: the worst level it crosses, padded by `slippage`. */
+const marketLimit = (side, worstPrice, slippage) =>
+  side === "buy" ? worstPrice * (1 + slippage) : worstPrice * (1 - slippage);
 
 /**
  * Inverse of the market quote: how many tokens `ckb` buys (side "buy", walking
  * asks) or how many must be sold to receive `ckb` (side "sell", walking bids).
  * Returns { base, short } where `short` means the book can't cover all of `ckb`.
+ * With `restPrice`, CKB beyond the book buys/sells at the price the remainder
+ * would rest at (see quoteMarketOrder), so it is never short.
  */
-export function baseForQuote({ side, ckb, asks, bids }) {
+export function baseForQuote({ side, ckb, asks, bids, restPrice = null, slippage = MARKET_SLIPPAGE }) {
   const levels = (side === "buy" ? asks : bids).filter((r) => !r.pending && !r.settling && r.amount > 0);
   let left = ckb;
   let base = 0;
@@ -229,6 +248,11 @@ export function baseForQuote({ side, ckb, asks, bids }) {
     const take = Math.min(level.amount, left / level.price);
     base += take;
     left -= take * level.price;
+  }
+  if (left > 1e-9 && restPrice) {
+    const last = levels[levels.length - 1];
+    const limit = Number(toPriceInput(last ? marketLimit(side, last.price, slippage) : restPrice));
+    if (limit > 0) return { base: base + left / limit, short: false };
   }
   return { base, short: left > 1e-9 };
 }
