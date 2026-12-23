@@ -1,6 +1,6 @@
 // Loads, validates, and supplies runtime configuration for the backend service.
 import AppError from "./services/error.js";
-import { Config, AppConfig, NODE_ENV, Hex, HashType, CkbNetwork } from "./types/index.js";
+import { Config, AppConfig, NODE_ENV, Hex, HashType, CkbNetwork, LiquidityConfig } from "./types/index.js";
 import * as dotenv from "dotenv";
 import { getDeployment, assertDexConfiguration } from "../../shared/deployment.mjs";
 
@@ -98,6 +98,58 @@ function parseHashType(name: string, value: string | undefined): HashType {
     return parsedValue as HashType;
 }
 
+/** Like parseInteger, but 0 is a real value (it switches a setting off) and a bad value is an error. */
+function parseNonNegativeInteger(name: string, value: string | undefined, fallback: number): number {
+    if (value == undefined || value.trim() === "") return fallback;
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new AppError(500, `${name} must be a non-negative integer`);
+    }
+    return parsed;
+}
+
+/** The liquidity wallet is opt-in: it exists only when its private key is set and not switched off. */
+export function parseLiquidityConfig(envs: NodeJS.ProcessEnv): LiquidityConfig | undefined {
+    const privateKey = envs.LIQUIDITY_BOT_PRIVATE_KEY?.trim();
+    if (!privateKey) return undefined;
+    if (envs.LIQUIDITY_BOT_ENABLED?.trim().toLowerCase() === "false") return undefined;
+    if (!/^0x[0-9a-fA-F]{64}$/.test(privateKey)) {
+        throw new AppError(500, "LIQUIDITY_BOT_PRIVATE_KEY must be 0x followed by 64 hex characters");
+    }
+
+    const spreadBps = parseInteger("LIQUIDITY_SPREAD_BPS", envs.LIQUIDITY_SPREAD_BPS, 100);
+    if (spreadBps >= 10_000) {
+        throw new AppError(500, "LIQUIDITY_SPREAD_BPS must be below 10000");
+    }
+    const initialPrice = envs.LIQUIDITY_INITIAL_PRICE?.trim() ? Number(envs.LIQUIDITY_INITIAL_PRICE) : undefined;
+    if (initialPrice !== undefined && !(initialPrice > 0)) {
+        throw new AppError(500, "LIQUIDITY_INITIAL_PRICE must be a positive number");
+    }
+
+    const skewBps = parseNonNegativeInteger("LIQUIDITY_SKEW_BPS", envs.LIQUIDITY_SKEW_BPS, 0);
+    if (skewBps >= 10_000) {
+        throw new AppError(500, "LIQUIDITY_SKEW_BPS must be below 10000");
+    }
+    const refillBelowPct = parseNonNegativeInteger("LIQUIDITY_REFILL_BELOW_PCT", envs.LIQUIDITY_REFILL_BELOW_PCT, 100);
+    if (refillBelowPct > 100) {
+        throw new AppError(500, "LIQUIDITY_REFILL_BELOW_PCT must be between 0 and 100");
+    }
+
+    return {
+        privateKey: privateKey as Hex,
+        spreadBps,
+        orderSize: BigInt(parseInteger("LIQUIDITY_ORDER_SIZE", envs.LIQUIDITY_ORDER_SIZE, 100)),
+        requoteBps: parseInteger("LIQUIDITY_REQUOTE_BPS", envs.LIQUIDITY_REQUOTE_BPS, 50),
+        intervalMs: parseInteger("LIQUIDITY_INTERVAL_MS", envs.LIQUIDITY_INTERVAL_MS, 10_000),
+        minCkbReserve: BigInt(parseInteger("LIQUIDITY_MIN_CKB_RESERVE", envs.LIQUIDITY_MIN_CKB_RESERVE, 200)) * 100_000_000n,
+        initialPrice,
+        dryRun: envs.LIQUIDITY_DRY_RUN?.trim().toLowerCase() === "true",
+        skewBps,
+        refillBelowPct,
+        refillCooldownMs: parseNonNegativeInteger("LIQUIDITY_REFILL_COOLDOWN_MS", envs.LIQUIDITY_REFILL_COOLDOWN_MS, 60_000),
+    };
+}
+
 function parseCkbNetwork(value: string | undefined): CkbNetwork {
     if (value == undefined || value.trim() === "") {
         return "testnet";
@@ -149,6 +201,7 @@ export default class AppConfiguration implements AppConfig {
             apiVersion: parseInteger("API_VERSION", envs.API_VERSION, DEFAULT_CONFIG.apiVersion),
             confirmationDepth: parseInteger("CONFIRMATION_DEPTH", envs.CONFIRMATION_DEPTH, DEFAULT_CONFIG.confirmationDepth),
             botPollInterval: parseInteger("BOT_POLL_INTERVAL_MS", envs.BOT_POLL_INTERVAL_MS, DEFAULT_CONFIG.botPollInterval),
+            liquidity: parseLiquidityConfig(envs),
         };
 
         return this.config;

@@ -1,6 +1,7 @@
 // Starts the backend HTTP and WebSocket services after MongoDB is ready and handles graceful shutdown.
 import { createExpressServer } from "./app.js";
 import DexOrderBot from "./bot/index.js";
+import LiquidityMaker from "./bot/liquidity-maker.js";
 import AppConfiguration from "./config.js";
 import { Database } from "./services/index.js";
 import { backfillSortKeys, cleanupObsoleteOrders, dropUniqueSettlementIndex, restoreOrder } from "./services/backfill.js";
@@ -45,9 +46,19 @@ export let config: Config | undefined = undefined;
   //Start dex order bot
   dexOrderBot.start();
 
+  // Optional liquidity wallet: keeps standing quotes the matcher settles user orders against.
+  const liquidityMaker = LiquidityMaker.fromConfig(config);
+  if (liquidityMaker) {
+    const { address, lockHash } = await liquidityMaker.init();
+    dexOrderBot.setNoSelfTradeOwner(lockHash);
+    liquidityMaker.start();
+    console.info(`Liquidity wallet active. Fund this address with LUCL and CKB: ${address}`);
+  }
+
   const shutdown = async (): Promise<void> => {
     console.info('Shutting down CKB Dex backend API');
     dexOrderBot.stop();
+    liquidityMaker?.stop();
     await realtime?.close();
     await new Promise<void>((resolve, reject) => {
       server.close((error) => {

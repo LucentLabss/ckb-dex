@@ -29,6 +29,18 @@ Copy `.env.example` to `.env`.
 | `PORT` | `3000` | HTTP and WebSocket port. |
 | `CONFIRMATION_DEPTH` | `10` | Blocks a transaction must be buried under before it is indexed. |
 | `BOT_POLL_INTERVAL_MS` | `15000` | How often the bot scans for new orders and runs matching (two independent loops). |
+| `LIQUIDITY_BOT_PRIVATE_KEY` | unset | Enables the liquidity wallet (see below). `0x` plus 64 hex characters. Keep it out of git and logs. |
+| `LIQUIDITY_BOT_ENABLED` | `true` | Set `false` to switch the liquidity wallet off while keeping the key. |
+| `LIQUIDITY_SPREAD_BPS` | `100` | How far its quotes sit above (sell) and below (buy) the reference price. |
+| `LIQUIDITY_ORDER_SIZE` | `100` | Token base units per quote. |
+| `LIQUIDITY_REQUOTE_BPS` | `50` | A quote is replaced once it drifts this far from its target. |
+| `LIQUIDITY_MIN_CKB_RESERVE` | `200` | CKB always kept free for fees and cancellations. |
+| `LIQUIDITY_INITIAL_PRICE` | unset | Shannons per base unit, used until the market has a first trade. |
+| `LIQUIDITY_INTERVAL_MS` | `10000` | How often quotes are checked. |
+| `LIQUIDITY_DRY_RUN` | `false` | `true` builds and logs every quote and cancel without sending anything. Try this first. |
+| `LIQUIDITY_SKEW_BPS` | `0` | Largest shift of both quotes toward the side the wallet is short of. `0` turns it off. |
+| `LIQUIDITY_REFILL_BELOW_PCT` | `100` | A live quote with less than this percent of its size left is replaced. `100` replaces it after any partial fill; `0` turns it off. |
+| `LIQUIDITY_REFILL_COOLDOWN_MS` | `60000` | Minimum time between such replacements on one side. |
 | `API_VERSION` | `1` | Sets the base path, `/api/v<N>`. |
 | `NODE_ENV` | `development` | `production` or `development`. |
 
@@ -197,3 +209,17 @@ src/
   models/           Mongoose models: order, trade, checkpoint, ingestion event
   middleware/       request id, bot auth, rate limiter, error handler
 ```
+
+## Liquidity wallet
+
+Setting `LIQUIDITY_BOT_PRIVATE_KEY` makes the backend keep one standing sell and one standing buy order on the book from that wallet. A user's order then matches against them straight away through the normal matcher, instead of waiting for another trader.
+
+- On startup it logs the wallet's address. Fund it with LUCL (for sells) and CKB (for buys, fees and order deposits). A sell quote locks about 530 CKB and a buy quote about 549 CKB plus the order's value, on top of `LIQUIDITY_MIN_CKB_RESERVE`.
+- The reference price is the last confirmed trade. A trade against the wallet itself has the wallet's spread taken back out, so its own fills don't push the price it quotes from. Until there is a trade it uses `LIQUIDITY_INITIAL_PRICE`, or does not quote.
+- A quote that drifts past `LIQUIDITY_REQUOTE_BPS` is cancelled and replaced once the cancel is indexed. A side stops quoting when its funds run out.
+- A quote that has been filled below `LIQUIDITY_REFILL_BELOW_PCT` of its size (by default, any partial fill) is cancelled and replaced at full size. This matters because a partly filled order cell is cut down to its minimum capacity, so the remainder can only be taken whole, or by a fill worth at least a payout cell (about 61 CKB), until it is replaced, at most once per `LIQUIDITY_REFILL_COOLDOWN_MS` per side.
+- With `LIQUIDITY_SKEW_BPS` set, both quotes shift toward the side the wallet is short of: holding mostly CKB raises them (the bid fills users' sells, so it gains tokens), holding mostly tokens lowers them. It balances inventory but does not stop a one-way market from draining a side; that side stops quoting when its funds run out, and the log says so.
+- `LIQUIDITY_DRY_RUN=true` runs everything except sending, so the first run can be checked in the logs.
+- The matcher never settles the wallet's buy against its own sell.
+- Tests: `npm run test:e2e:devnet` runs everything above on a local OffCKB devnet (about 15 minutes, starts `offckb node` itself), and `npm run test:e2e:testnet-dry-run` checks the wallet from `.env` against real testnet without sending anything.
+- Quotes still go through the usual indexing, so they appear on the book after `CONFIRMATION_DEPTH` blocks; a user's order is matched as soon as it is indexed.

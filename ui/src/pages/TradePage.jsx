@@ -6,6 +6,7 @@ import OrderPanel from "../components/trade/OrderPanel.jsx";
 import OpenOrders from "../components/trade/OpenOrders.jsx";
 import OrderConfirmModal from "../components/trade/OrderConfirmModal.jsx";
 import SwapCard from "../components/swap/SwapCard.jsx";
+import SimpleOrders from "../components/swap/SimpleOrders.jsx";
 import { useTradeMode } from "../context/ModeContext.jsx";
 import { useOrders } from "../hooks/useOrders.js";
 
@@ -40,15 +41,10 @@ export default function TradePage() {
   if (!isPro) {
     return (
       <main className="swap-page">
-        <SwapCard onReview={startReview} onDraftReady={prebuildOrder} onShowPro={() => setMode("pro")} />
-        {open.length > 0 && (
-          <p className="swap-open">
-            You have {open.length} order{open.length === 1 ? "" : "s"} waiting to fill.{" "}
-            <button type="button" onClick={() => setMode("pro")}>
-              View or cancel in Pro mode
-            </button>
-          </p>
-        )}
+        <div className="swap-layout">
+          <SwapCard onReview={startReview} onDraftReady={prebuildOrder} onShowPro={() => setMode("pro")} />
+          <SimpleOrders open={open} history={history} onCancel={cancelOrder} />
+        </div>
         {confirmModal}
       </main>
     );

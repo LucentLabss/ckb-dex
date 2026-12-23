@@ -1003,18 +1003,6 @@ body.modal-open {
   color: var(--mut);
   font-size: 13px;
 }
-.swap-open {
-  margin: 0;
-  color: var(--mut);
-  font-size: 14px;
-  text-align: center;
-}
-.swap-open button {
-  padding: 0;
-  color: var(--green);
-  font-size: 14px;
-}
-
 /* quiet "reconnecting" hint for background connection failures */
 .conn-hint {
   position: fixed;
@@ -1096,4 +1084,153 @@ body.modal-open {
   margin-top: 4px;
   color: var(--mut);
   font-size: 12px;
+}
+
+/* simple mode: pending and completed swaps */
+/* swap card and swaps card side by side, each a third of the row's width, centred; stacked on narrow screens */
+.swap-layout {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, calc((100% - 40px) / 3)));
+  justify-content: center;
+  gap: 20px;
+  align-items: stretch;
+  width: 100%;
+  max-width: 1180px;
+}
+.swap-layout .swap,
+.swap-layout .so {
+  max-width: none;
+}
+@media (max-width: 900px) {
+  .swap-layout {
+    grid-template-columns: 1fr;
+    max-width: 460px;
+  }
+  .swap-layout .so {
+    contain: none;
+    max-height: 480px;
+  }
+}
+/* the swaps card never makes the row taller than the swap card: its list scrolls instead */
+.swap-layout .so {
+  contain: size;
+}
+.so {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 820px;
+  padding: 18px 20px;
+  border-radius: 20px;
+}
+.so h2 {
+  margin: 0 0 4px;
+  font-size: 17px;
+}
+.so-group + .so-group {
+  margin-top: 6px;
+}
+.so-group {
+  min-width: 0;
+}
+.so h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 6px;
+  color: var(--mut);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.so-count {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.15);
+  color: #8fd3ff;
+  font-size: 11px;
+}
+.so ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.so-empty {
+  margin: 8px 0 0;
+  color: var(--mut);
+  font-size: 14px;
+}
+.so-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.so-row:first-child {
+  border-top: 0;
+}
+.so-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.so-main b {
+  font-size: 15px;
+}
+.so-main small,
+.so-time {
+  color: var(--mut);
+  font-size: 12.5px;
+}
+.so-row.buy .so-main b {
+  color: var(--green);
+}
+.so-row.sell .so-main b {
+  color: var(--red);
+}
+.so-row.muted .so-main b {
+  color: var(--mut);
+}
+.so-row.bad .so-main small {
+  color: var(--red);
+}
+.so-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  text-align: right;
+}
+.so-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #cfe6ff;
+  font-size: 13px;
+}
+.so-state.ok {
+  color: var(--green);
+  font-weight: 700;
+}
+.so-cancel {
+  padding: 0;
+  color: var(--mut);
+  font-size: 12.5px;
+  text-decoration: underline;
+}
+.so-cancel:hover {
+  color: var(--red);
+}
+.so-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  margin-right: -8px;
+  padding-right: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
 }
