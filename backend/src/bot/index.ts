@@ -89,6 +89,8 @@ export default class DexOrderBot implements DexOrderBotTrait {
 
   private _pendingPairOrders: OrderDoc[] = [];
   private _health: MatchHealth | undefined;
+  /** Lock hash of the liquidity wallet: its own buys and sells are never matched with each other. */
+  private noSelfTradeOwner: string | undefined;
   private scanning = false;
   private matching = false;
   private scanVerified = false;
@@ -168,6 +170,16 @@ export default class DexOrderBot implements DexOrderBotTrait {
 
   async init(): Promise<void> {
     await verifyDeployment(ccc, this.client, getDeployment(this.config.ckbNetwork));
+  }
+
+  /** Stops the given wallet's buys from being settled against its own sells (wash trades). */
+  setNoSelfTradeOwner(ownerLockHash: string | undefined): void {
+    this.noSelfTradeOwner = ownerLockHash?.toLowerCase();
+  }
+
+  private isSelfTrade(a: OrderDoc, b: OrderDoc): boolean {
+    const owner = a.ownerLockHash?.toLowerCase();
+    return owner !== undefined && owner === this.noSelfTradeOwner && owner === b.ownerLockHash?.toLowerCase();
   }
 
   get pendingPairOrders(): OrderDoc[] {
@@ -858,6 +870,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
         for (const sell of sells) {
           if (
             takenSells.has(sell._id!) ||
+            this.isSelfTrade(buy, sell) ||
             this.health.isOrderBackedOff(sell._id!, now) ||
             this.health.isPairBlocked(buy._id!, sell._id!, now)
           ) {
@@ -1007,7 +1020,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
 
     for (const sell of sells.slice(sells.indexOf(first) + 1)) {
       if (unfilled <= 0n || more.length + 1 >= MAX_SELLS_PER_SETTLEMENT) break;
-      if (taken.has(sell._id!) || this.health.isOrderBackedOff(sell._id!, now) || this.health.isPairBlocked(buy._id!, sell._id!, now)) continue;
+      if (taken.has(sell._id!) || this.isSelfTrade(buy, sell) || this.health.isOrderBackedOff(sell._id!, now) || this.health.isPairBlocked(buy._id!, sell._id!, now)) continue;
 
       const sellPriceNum = BigInt(sell.priceNum ?? sell.pricePerToken.toString());
       const sellPriceDen = BigInt(sell.priceDen ?? 1) || 1n;
@@ -1075,7 +1088,7 @@ export default class DexOrderBot implements DexOrderBotTrait {
 
     for (const buy of buys.slice(buys.indexOf(first) + 1)) {
       if (unfilled <= 0n || more.length + 1 >= MAX_SELLS_PER_SETTLEMENT) break;
-      if (taken.has(buy._id!) || this.health.isOrderBackedOff(buy._id!, now) || this.health.isPairBlocked(buy._id!, sell._id!, now)) continue;
+      if (taken.has(buy._id!) || this.isSelfTrade(buy, sell) || this.health.isOrderBackedOff(buy._id!, now) || this.health.isPairBlocked(buy._id!, sell._id!, now)) continue;
 
       const buyPriceNum = BigInt(buy.priceNum ?? buy.pricePerToken.toString());
       const buyPriceDen = BigInt(buy.priceDen ?? 1) || 1n;
